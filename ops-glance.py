@@ -58,7 +58,7 @@ for i in board.values():
     wait.append({"id": i["id"], "kind": kind, "text": short(text, 200), "age_h": age_h, "open": target(i)})
 wait.sort(key=lambda w: -(w["age_h"] or 0))
 wids = {w["id"] for w in wait}
-names_you = sorted(i["id"] for i in board.values() if i.get("id") not in wids and i.get("status") not in CLOSED
+names_you = sorted(i["id"] for i in board.values() if i.get("id") not in wids and i.get("status") not in CLOSED | {"card"}
                    and re.match(r"(?i)^nikolai\b", i.get("next") or ""))
 
 # Dispatcher
@@ -94,12 +94,13 @@ if ex(P("dispatch", "runs.jsonl")):
         if r.get("event") == "start": starts += 1
         if r.get("event") == "end": usd += float(r.get("usd") or 0)
 paused = os.path.exists(P("PAUSE-DISPATCH"))
+cap = re.search(r"DAY_USD = (\d+)", open(P("bin", "_chat.py")).read()) if ex(P("bin", "_chat.py")) else None   # $/day hard stop (25 Nov 2026)
 loaded = DL in jobs
 stale = age_min is None or (interval is not None and age_min > interval / 60 * 1.5 + 5)
 dispatch = {"paused": paused, "loaded": loaded, "exit": jobs.get(DL, {}).get("status"), "ok": loaded and not stale and jobs.get(DL, {}).get("status") in ("0", "-"),
             "last_tick": last_tick.strftime("%H:%M") if last_tick else None, "last_line": short(last_line, 120), "age_min": age_min,
             "interval_min": interval // 60 if interval else None, "live": live, "max_live": max_live, "starts_today": starts, "max_day": max_day,
-            "usd_today": round(usd, 2), "usd_cap": round(max_day * (w_usd + j_usd), 2) if m else None, "pause_file": P("PAUSE-DISPATCH"),
+            "usd_today": round(usd, 2), "usd_cap": float(cap[1]) if cap else (round(max_day * (w_usd + j_usd), 2) if m else None), "pause_file": P("PAUSE-DISPATCH"),
             "log": ex(P("dispatch", "dispatch.log")), "runs": ex(P("dispatch", "runs.jsonl"))}
 
 failed = []
@@ -122,13 +123,18 @@ for f in sorted(glob.glob(P("cards", "*.json"))):
                       "outlook_send_mail": "mail", "merge": "merge", "command": "command", "decision": "yes"}.get(a.get("kind"), a.get("kind") or "?") for a in acts)
     cards.append({"id": c.get("id"), "type": c.get("type") or "other", "state": c["state"], "summary": short(c.get("summary") or c.get("ask"), 200),
                   "does": does, "age_h": round((now - u).total_seconds() / 3600, 1) if u else None, "error": short(c.get("last_error"), 160) or None,
-                  "open": next((a["body_file"] for a in acts if ex(a.get("body_file"))), None) or f})
+                  "open": next((a["body_file"] for a in acts if ex(a.get("body_file"))), None) or f,
+                  "source": c.get("source_line"), "source_open": [p for p in c.get("source_open") or [] if ex(p)]})
 cards.sort(key=lambda c: -(c["age_h"] or 0))
 mc = re.search(r"MAX_CARDS = (\d+)", open(P("bin", "_chat.py")).read()) if ex(P("bin", "_chat.py")) else None
 wait = [w for w in wait if w["id"] not in {c["id"] for c in cards}]
 
 digest = ex(P("digest", today.isoformat() + ".md"))
+# Morning 1-1 (25 Nov 2026): today's brief page from bin/morning-brief.py (else the newest); new = today's page exists and has no .seen mark.
+morning = ex(P("morning", today.isoformat() + ".html")) or ex(P("morning", "latest.html"))
+morning_new = bool(ex(P("morning", today.isoformat() + ".html"))) and not os.path.exists(P("morning", today.isoformat() + ".seen"))
 print(json.dumps({"now": dt.datetime.now().strftime("%H:%M"), "waiting": wait, "names_you": names_you, "digest": digest,
+                  "morning": morning, "morning_new": morning_new,
                   "board": P("board.jsonl"), "dispatch": dispatch, "launchd": {"jobs": len(jobs), "failed": failed},
                   "closed_today": closed, "cards": cards, "max_cards": int(mc[1]) if mc else None,
                   "card_approve": P("bin", "card-approve")}, ensure_ascii=False))

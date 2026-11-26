@@ -160,8 +160,10 @@ struct Glance: Decodable {
     struct Job: Decodable { let label: String; let status: String; let log: String? }
     struct Launchd: Decodable { let jobs: Int; let failed: [Job] }
     struct Card: Decodable { let id: String; let type: String; let state: String; let summary: String; let does: String
-                             let age_h: Double?; let error: String?; let open: String? }
+                             let age_h: Double?; let error: String?; let open: String?
+                             let source: String?; let source_open: [String]? }   // dream cards: where the idea came from
     let waiting: [Item]; let names_you: [String]; let digest: String?; let board: String
+    let morning: String?; let morning_new: Bool?   // Morning 1-1 brief (25 Nov 2026): today's page, and true until he opens it
     let dispatch: Dispatch; let launchd: Launchd; let closed_today: [String]
     let cards: [Card]; let max_cards: Int?; let card_approve: String
 }
@@ -211,6 +213,12 @@ final class Ops: ObservableObject {
         return false
     }
     @Published var cardMsg: [String: String] = [:]
+    // Kill asks why inline (25 Nov 2026): the first click opens a text field in the panel, Confirm passes the text to --kill.
+    @Published var killing: String? = nil { didSet { DispatchQueue.main.async { self.onChange?() } } }   // the why-row needs panel height
+    @Published var killWhy = ""
+    static func killReason(_ why: String) -> String {
+        let t = why.trimmingCharacters(in: .whitespacesAndNewlines); return t.isEmpty ? "no reason given" : t }
+    func kill(_ id: String) { let why = Ops.killReason(killWhy); killing = nil; killWhy = ""; card(id, ["--kill", why]) }
     func card(_ id: String, _ args: [String]) {
         guard let path = g?.card_approve, !cardBusy.contains(id) else { NSSound.beep(); return }
         cardBusy.insert(id); cardMsg[id] = args.isEmpty ? "approving..." : args[0] == "--kill" ? "killing..." : "opening..."
@@ -249,7 +257,7 @@ final class Ops: ObservableObject {
 }
 
 let maxRows = 6
-let maxCardRows = 5
+let maxCardRows = 10   // = MAX_CARDS: every open card gets its buttons (25 Nov: "nothing that waits on him may lack a button")
 
 // Opens a file as text. A script is never run by a click.
 func openText(_ path: String?) {
@@ -258,6 +266,14 @@ func openText(_ path: String?) {
     p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
     p.arguments = ["-t", path]
     try? p.run()
+}
+
+// Opens the Morning 1-1 page in the browser and marks today's brief as seen (<day>.seen next to it). No page: beep.
+func openMorning(_ path: String?) {
+    guard let path, FileManager.default.fileExists(atPath: path) else { NSSound.beep(); return }
+    let u = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+    FileManager.default.createFile(atPath: u.deletingPathExtension().path + ".seen", contents: Data())
+    NSWorkspace.shared.open(u)
 }
 
 func ageText(_ h: Double?) -> String {
@@ -281,7 +297,8 @@ func opsHeight(_ ops: Ops) -> CGFloat {
     guard let g = ops.g else { return 30 }
     let more: CGFloat = g.waiting.count > maxRows || !g.names_you.isEmpty ? rowH : 0
     let nc = min(g.cards.count, maxCardRows)
-    let cardsH: CGFloat = 24 + CGFloat(nc) * (2 * rowH + 6) + (g.cards.count > maxCardRows ? rowH : 0) + 8
+    let ns = g.cards.prefix(maxCardRows).filter { $0.source != nil }.count
+    let cardsH: CGFloat = 24 + CGFloat(nc) * (2 * rowH + 6) + CGFloat(ns) * rowH + (ops.killing != nil ? rowH : 0) + (g.cards.count > maxCardRows ? rowH : 0) + 8
     return cardsH + 24 + CGFloat(ops.rows) * rowH + more + 14 + 4 * rowH + 8
 }
 
@@ -366,9 +383,23 @@ struct NotchView: View {
                         cardButton("Approve", "checkmark", .green, armed == "a" + c.id, help: "Runs: \(c.does). Click twice. Re-judges first if the text changed.") {
                             if arm("a" + c.id) { ops.card(c.id, []) } }.disabled(busy || c.state == "queued")
                         cardButton("Edit", "pencil", .white, false, help: "Opens the text. Approve after an edit re-judges it.") { ops.card(c.id, ["--edit"]) }.disabled(busy)
-                        cardButton("Kill", "xmark", .red, armed == "k" + c.id, help: "Closes the card and drops the item. Click twice.") {
-                            if arm("k" + c.id) { ops.card(c.id, ["--kill", "killed in Awake"]) } }.disabled(busy)
+                        cardButton("Kill", "xmark", .red, false, help: "Asks why, then closes the card and drops the item.") {
+                            if ops.killing == c.id { ops.killing = nil } else { ops.killing = c.id; ops.killWhy = "" } }.disabled(busy)
                     }.frame(height: rowH)
+                    if ops.killing == c.id {   // inline, not a pop-up: why? -> Confirm kill. Empty still kills ("no reason given").
+                        HStack(spacing: 6) {
+                            TextField("why? optional", text: $ops.killWhy).textFieldStyle(.roundedBorder).font(.system(size: 10))
+                                .onSubmit { ops.kill(c.id) }
+                            cardButton("Confirm kill", "xmark", .red, false, help: "Kills the card with this reason. The dream does not repropose it.") { ops.kill(c.id) }
+                            cardButton("Cancel", "arrow.uturn.left", .white, false, help: "Keeps the card.") { ops.killing = nil }
+                        }.frame(height: rowH).padding(.leading, 4)
+                    }
+                    if let src = c.source {   // one source line; a click opens the vault note(s)
+                        Button { for p in c.source_open ?? [] { NSWorkspace.shared.open(URL(fileURLWithPath: p)) } } label: {
+                            Text(src).font(.system(size: 10)).underline().foregroundStyle(Color.blue).lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 4)
+                        }.buttonStyle(.plain).help("Opens: " + (c.source_open ?? []).map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")).frame(height: rowH)
+                    }
                 }.padding(.bottom, 6)
             }
             if n > maxCardRows {
@@ -384,14 +415,15 @@ struct NotchView: View {
             if let g = ops.g {
                 cardsView(g)
                 let n = g.waiting.count
-                Button { openText(g.digest) } label: {
+                Button { openMorning(g.morning); ops.refresh() } label: {
                     HStack(spacing: 6) {
                         Text(n == 0 ? "Nothing waits on you" : "\(n) wait\(n == 1 ? "s" : "") on you" + (g.waiting.first?.age_h).map { " · oldest \(ageText($0))" }.orEmpty)
                             .font(.system(size: 13, weight: .semibold)).foregroundStyle(n == 0 ? Color.green : .orange)
                         Spacer()
-                        Text("digest ›").font(.system(size: 11)).foregroundStyle(.secondary)
+                        Text("Morning 1-1 ›").font(.system(size: 11, weight: g.morning_new == true ? .bold : .regular))
+                            .foregroundStyle(g.morning_new == true ? Color.orange : .secondary)
                     }.frame(height: 24).contentShape(Rectangle())
-                }.buttonStyle(.plain).help("Opens today's 08:15 digest")
+                }.buttonStyle(.plain).help("Opens today's Morning 1-1 brief (07:30). Type /morning-1-1 in Claude to walk it.")
                 ForEach(g.waiting.prefix(maxRows), id: \.id) { it in
                     Button { openText(it.open) } label: {
                         HStack(spacing: 6) {
@@ -537,6 +569,51 @@ final class App: NSObject, NSApplicationDelegate {
     var screen: NSScreen?
     var closeWork: DispatchWorkItem?
     var dwellStart: Date?
+    var pinUntil = Date.distantPast    // a menu-bar click keeps the panel open 8 s, so the pointer can travel to it
+
+    // Menu-bar badge (25 Nov 2026, "how do I get noticed"): an orange count while decision cards are open, hidden at 0.
+    // No pop-up and no sound (his 17 Nov rule). A click opens the notch panel.
+    lazy var statusItem: NSStatusItem = {
+        let s = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        s.button?.target = self; s.button?.action = #selector(badgeClick)
+        s.button?.toolTip = "Decision cards wait in Awake. Click to open."
+        return s
+    }()
+    @objc func badgeClick() { pinUntil = Date().addingTimeInterval(8); setExpanded(true, why: "menubar-badge") }
+    func updateBadge() {
+        let n = ops.g?.cards.count ?? 0, oneOnOne = ops.g?.morning_new == true   // "1-1" shows until today's brief is opened
+        statusItem.isVisible = n > 0 || oneOnOne
+        guard n > 0 || oneOnOne else { return }
+        let failed = ops.g?.cards.contains { $0.state == "failed" } ?? false
+        statusItem.button?.attributedTitle = NSAttributedString(string: oneOnOne ? (n > 0 ? " 1-1 · \(n) " : " 1-1 ") : " \(n) ", attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold), .foregroundColor: NSColor.black,
+            .backgroundColor: failed ? NSColor.systemRed : NSColor.systemOrange])
+        // Proof for checks (no screen recording here): the badge's own window frame, written once per change of count.
+        let f = statusItem.button?.window?.frame ?? .zero, line = "badge \(n) visible=\(statusItem.isVisible) frame=\(Int(f.minX)),\(Int(f.minY)) \(Int(f.width))x\(Int(f.height))\n"
+        if line != lastBadge { lastBadge = line
+            try? Data(line.utf8).write(to: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Awake-badge.log")) }
+    }
+    var lastBadge = ""
+
+    // awake://card/<id>/approve|kill (the Approve / Kill links in the Morning 1-1 page). A link never acts on its own:
+    // Awake shows the card and asks once; only his click in that dialog runs card-approve (any web page could open the link).
+    func application(_: NSApplication, open urls: [URL]) {
+        for u in urls where u.scheme == "awake" && u.host == "card" {
+            let p = u.pathComponents.filter { $0 != "/" }
+            guard p.count == 2, p[0].range(of: #"^B\d+$"#, options: .regularExpression) != nil, ["approve", "kill"].contains(p[1]) else { NSSound.beep(); continue }
+            let id = p[0], kill = p[1] == "kill"
+            let c = ops.g?.cards.first { $0.id == id }
+            let a = NSAlert()
+            a.messageText = (kill ? "Kill " : "Approve ") + id + "?"
+            a.informativeText = (c.map { $0.summary + "\n\nApprove runs: " + $0.does } ?? "This card is not open any more.")
+            if c == nil { a.runModal(); continue }
+            let why = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24)); why.placeholderString = "why (optional)"
+            if kill { a.accessoryView = why }
+            a.addButton(withTitle: kill ? "Kill" : "Approve"); a.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            if a.runModal() == .alertFirstButtonReturn { ops.card(id, kill ? ["--kill", Ops.killReason(why.stringValue)] : []) }
+        }
+    }
 
     func applicationDidFinishLaunching(_: Notification) {
         panel = Panel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -547,7 +624,7 @@ final class App: NSObject, NSApplicationDelegate {
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
         panel.contentView = NSHostingView(rootView: NotchView(m: model, h: hover, ops: ops))
-        ops.onChange = { [weak self] in self?.resize() }
+        ops.onChange = { [weak self] in self?.resize(); self?.updateBadge() }
         NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
             guard let self, !self.hover.expanded else { return }
             let p = NSEvent.mouseLocation
@@ -602,7 +679,8 @@ final class App: NSObject, NSApplicationDelegate {
             let open = NSRect(x: f.midX - openW / 2 - 16, y: f.maxY - hover.openH - 16,
                               width: openW + 32, height: hover.openH + 16)
             // Stays open while the pointer is over the notch zone or the panel. Closes 300 ms after it leaves both.
-            if NSMouseInRect(p, open, false) || NSMouseInRect(p, hotRect(f), false) { closeWork?.cancel(); closeWork = nil }
+            if NSMouseInRect(p, open, false) { pinUntil = .distantPast }   // reached the panel: normal hover rules from here
+            if NSMouseInRect(p, open, false) || NSMouseInRect(p, hotRect(f), false) || Date() < pinUntil { closeWork?.cancel(); closeWork = nil }
             else if closeWork == nil {
                 let w = DispatchWorkItem { [weak self] in self?.setExpanded(false) }
                 closeWork = w
@@ -647,6 +725,7 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--snapshot" {
     let m = Model(), h = Hover(), ops = Ops()
     let (g, e) = Ops.load()
     if let g { ops.setForSnapshot(g) } else { FileHandle.standardError.write(Data((e ?? "load failed").utf8)); exit(1) }
+    if let k = ProcessInfo.processInfo.environment["AWAKE_KILLING"] { ops.killing = k; ops.killWhy = ProcessInfo.processInfo.environment["AWAKE_KILL_WHY"] ?? "" }  // check: render the open why-field
     h.expanded = true; h.notch = CGSize(width: 200, height: 32); h.hasNotch = true
     h.openH = baseH + opsHeight(ops) + 48
     MainActor.assumeIsolated {
@@ -658,14 +737,14 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--snapshot" {
     exit(0)
 }
 
-// Awake --card <id> [--edit | --kill why]: runs the same Ops.card call the card buttons run (Process, env, last output line), prints
+// Awake --card <id> [--edit | --kill [why]]: runs the same Ops.card call the card buttons run (Process, env, last output line), prints
 // the line the panel would show, and exits. For checks: the buttons themselves only add the second-click guard in front of this.
 if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--card" {
     let ops = Ops(), id = CommandLine.arguments[2], rest = Array(CommandLine.arguments.dropFirst(3))
     let (g, e) = Ops.load()
     guard let g else { FileHandle.standardError.write(Data((e ?? "load failed").utf8)); exit(1) }
     ops.setForSnapshot(g)
-    ops.card(id, rest)
+    if rest.first == "--kill" { ops.killWhy = rest.dropFirst().joined(separator: " "); ops.kill(id) } else { ops.card(id, rest) }  // same path as Confirm kill
     while ops.cardBusy.contains(id) { RunLoop.main.run(until: Date().addingTimeInterval(0.2)) }
     print(ops.cardMsg[id] ?? "no message"); exit(0)
 }
