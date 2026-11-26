@@ -567,6 +567,7 @@ final class App: NSObject, NSApplicationDelegate {
     var opsTimer: Timer?
     var panel: Panel!
     var screen: NSScreen?
+    var placedFor = NSRect.zero        // the screen frame the panel was last placed for
     var closeWork: DispatchWorkItem?
     var dwellStart: Date?
     var pinUntil = Date.distantPast    // a menu-bar click keeps the panel open 8 s, so the pointer can travel to it
@@ -644,12 +645,15 @@ final class App: NSObject, NSApplicationDelegate {
         RunLoop.main.add(t, forMode: .common)
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { [weak self] _ in
-            self?.place(on: self?.screen ?? NSScreen.main ?? NSScreen.screens[0])
+            // A resolution or display change can leave self.screen stale (old frame), so pick a live screen.
+            // track() also re-places when the live frame differs from placedFor (26 Nov: panel stuck mid-screen).
+            self?.place(on: NSScreen.main ?? NSScreen.screens[0])
         }
     }
 
     func place(on s: NSScreen) {
         screen = s
+        placedFor = s.frame
         let left = s.auxiliaryTopLeftArea?.width ?? 0, right = s.auxiliaryTopRightArea?.width ?? 0
         hover.hasNotch = s.safeAreaInsets.top > 0 && left > 0
         hover.notch = hover.hasNotch ? CGSize(width: s.frame.width - left - right, height: s.safeAreaInsets.top)
@@ -687,7 +691,7 @@ final class App: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
             }
         } else {
-            if s != screen { place(on: s) }
+            if s != screen || s.frame != placedFor { place(on: s) }
             let hot = hotRect(f)
             // Opens only after the pointer rests 300 ms in the notch zone. A pass-through never opens it. A click is the second trigger.
             if NSMouseInRect(p, hot, false) {
