@@ -7,6 +7,7 @@ import SwiftUI
 import IOKit.pwr_mgt
 import IOKit.ps
 import ServiceManagement
+import UniformTypeIdentifiers
 
 // MARK: - Sleep state
 
@@ -281,6 +282,91 @@ func ageText(_ h: Double?) -> String {
     return h < 1 ? "\(max(1, Int(h * 60))) m" : h < 48 ? "\(Int(h)) h" : "\(Int(h / 24)) d"
 }
 
+// MARK: - Transcribe (26 Nov 2026): runs ~/.claude/bin/transcribe on a file he drops or picks.
+// Files only. Awake never opens the microphone ("never listen to my mic again", 23 Nov). Everything runs on the Mac.
+
+final class Transcriber: ObservableObject {
+    static let cli = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/bin/transcribe").path
+    @Published private(set) var running = false
+    @Published private(set) var pct = 0
+    @Published private(set) var phase = ""
+    @Published private(set) var file: String?
+    @Published private(set) var outputs: [String] = []   // .txt .srt .json
+    @Published private(set) var error: String?
+    @Published var speakers = UserDefaults.standard.bool(forKey: "txSpeakers") { didSet { UserDefaults.standard.set(speakers, forKey: "txSpeakers") } }
+    @Published var lang = UserDefaults.standard.string(forKey: "txLang") ?? "auto" { didSet { UserDefaults.standard.set(lang, forKey: "txLang") } }
+    @Published var dropping = false
+    var onChange: (() -> Void)?
+
+    func run(_ path: String) {
+        guard !running, FileManager.default.fileExists(atPath: path) else { NSSound.beep(); return }
+        running = true; pct = 0; phase = "starting"; file = path; outputs = []; error = nil; onChange?()
+        let p = Process(), out = Pipe(), err = Pipe()
+        p.executableURL = URL(fileURLWithPath: Transcriber.cli)
+        p.arguments = [path, "--lang", lang] + (speakers ? ["--speakers"] : [])
+        // A GUI app gets a bare PATH; whisper-cli and ffmpeg live in Homebrew.
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
+        p.environment = env
+        p.standardOutput = out; p.standardError = err
+        var tail = ""
+        err.fileHandleForReading.readabilityHandler = { [weak self] h in
+            guard let s = String(data: h.availableData, encoding: .utf8), !s.isEmpty else { return }
+            for line in s.split(separator: "\n") {
+                let parts = line.split(separator: " ", maxSplits: 2)
+                if parts.count >= 2, parts[0] == "PROGRESS", let n = Int(parts[1]) {
+                    let ph = parts.count > 2 ? String(parts[2]) : ""
+                    DispatchQueue.main.async { self?.pct = n; self?.phase = ph }
+                } else { tail = String(line) }
+            }
+        }
+        p.terminationHandler = { [weak self] p in
+            err.fileHandleForReading.readabilityHandler = nil
+            let o = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.running = false
+                if p.terminationStatus == 0 { self.outputs = o.split(separator: "\n").map(String.init) }
+                else { self.error = tail.isEmpty ? "transcribe exit \(p.terminationStatus)" : tail }
+                self.onChange?()
+            }
+        }
+        do { try p.run() } catch { running = false; self.error = "transcribe did not start: \(Transcriber.cli)"; onChange?() }
+    }
+
+    func pick() {
+        let o = NSOpenPanel()
+        o.allowedContentTypes = [.audiovisualContent]
+        o.message = "Pick an audio or video file. It is transcribed on this Mac."
+        NSApp.activate(ignoringOtherApps: true)
+        if o.runModal() == .OK, let u = o.url { run(u.path) }
+    }
+
+    func reveal() { if let t = outputs.first { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: t)]) } }
+    func copyText() {
+        guard let t = outputs.first, let s = try? String(contentsOfFile: t, encoding: .utf8) else { NSSound.beep(); return }
+        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(s, forType: .string)
+        phase = "copied to clipboard"
+    }
+
+    // Drop of a Finder file on the open panel.
+    func drop(_ providers: [NSItemProvider]) -> Bool {
+        guard let pr = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else { return false }
+        _ = pr.loadObject(ofClass: URL.self) { u, _ in
+            if let u, u.isFileURL { DispatchQueue.main.async { self.run(u.path) } }
+        }
+        return true
+    }
+
+    var statusLine: String? {
+        let name = file.map { ($0 as NSString).lastPathComponent } ?? ""
+        if running { return "\(pct)% \(phase) · \(name)" }
+        if let error { return "Failed: " + error }
+        if !outputs.isEmpty { return phase.hasPrefix("done") || phase == "copied to clipboard" ? "\(name): \(phase)" : "\(name): done" }
+        return nil
+    }
+}
+
 // MARK: - Notch panel
 
 final class Hover: ObservableObject {
@@ -292,6 +378,7 @@ final class Hover: ObservableObject {
 
 let openW: CGFloat = 400
 let baseH: CGFloat = 176      // the sleep controls
+func txHeight(_ tx: Transcriber) -> CGFloat { 26 + 14 + (tx.statusLine == nil ? 0 : rowH) }   // the transcribe row(s) + spacing
 let rowH: CGFloat = 20
 func opsHeight(_ ops: Ops) -> CGFloat {
     guard let g = ops.g else { return 30 }
@@ -306,6 +393,7 @@ struct NotchView: View {
     @ObservedObject var m: Model
     @ObservedObject var h: Hover
     @ObservedObject var ops: Ops
+    @ObservedObject var tx: Transcriber
     let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
     var body: some View {
@@ -340,7 +428,36 @@ struct NotchView: View {
         .frame(width: openW + 20, height: h.openH + 20, alignment: .top)
         .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.82), value: h.expanded)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: m.isOn)
+        .onDrop(of: [.fileURL], isTargeted: $tx.dropping) { tx.drop($0) }
         .preferredColorScheme(.dark)
+    }
+
+    // Transcribe a file he drops on the panel or picks. Files only, never the microphone.
+    var txView: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Button(action: tx.pick) {
+                    Label(tx.dropping ? "Drop to transcribe" : "Transcribe file...", systemImage: "waveform")
+                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(tx.dropping ? Color.black : .white)
+                        .padding(.horizontal, 9).frame(height: 22)
+                        .background(Capsule().fill(tx.dropping ? Color.orange : Color.white.opacity(0.12)))
+                }.buttonStyle(.plain).disabled(tx.running).help("Pick an audio or video file, or drop one on this panel. Runs on this Mac. Never uses the microphone.")
+                pill("Speakers", tx.speakers) { tx.speakers.toggle() }
+                Button { tx.lang = ["auto": "no", "no": "en", "en": "auto"][tx.lang] ?? "auto" } label: {
+                    Text("Lang: \(tx.lang)").font(.system(size: 11)).foregroundStyle(.secondary)
+                }.buttonStyle(.plain).help("auto, no or en. Click to change.")
+                Spacer()
+                if tx.running { ProgressView(value: Double(tx.pct), total: 100).frame(width: 60) }
+                if !tx.outputs.isEmpty && !tx.running {
+                    cardButton("Copy", "doc.on.doc", .white, false, help: "Copies the transcript text") { tx.copyText() }
+                    cardButton("Finder", "folder", .white, false, help: "Shows the .txt, .srt and .json in Finder") { tx.reveal() }
+                }
+            }.frame(height: 26)
+            if let s = tx.statusLine {
+                Text(s).font(.system(size: 10)).foregroundStyle(tx.error != nil ? Color.red : .secondary).lineLimit(1).truncationMode(.middle)
+                    .frame(height: rowH).help(tx.file ?? "")
+            }
+        }
     }
 
     // Approve and Kill need a second click within 4 s, so a pass of the pointer never sends.
@@ -502,6 +619,7 @@ struct NotchView: View {
         VStack(spacing: 14) {
             opsView
             Divider().overlay(Color.white.opacity(0.15))
+            txView
             HStack(spacing: 14) {
                 Button(action: m.toggle) {
                     Image(systemName: m.isOn ? "cup.and.saucer.fill" : "cup.and.saucer")
@@ -564,6 +682,7 @@ final class App: NSObject, NSApplicationDelegate {
     let model = Model()
     let hover = Hover()
     let ops = Ops()
+    let tx = Transcriber()
     var opsTimer: Timer?
     var panel: Panel!
     var screen: NSScreen?
@@ -624,8 +743,9 @@ final class App: NSObject, NSApplicationDelegate {
         panel.isOpaque = false
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
-        panel.contentView = NSHostingView(rootView: NotchView(m: model, h: hover, ops: ops))
+        panel.contentView = NSHostingView(rootView: NotchView(m: model, h: hover, ops: ops, tx: tx))
         ops.onChange = { [weak self] in self?.resize(); self?.updateBadge() }
+        tx.onChange = { [weak self] in self?.resize() }
         NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
             guard let self, !self.hover.expanded else { return }
             let p = NSEvent.mouseLocation
@@ -665,7 +785,7 @@ final class App: NSObject, NSApplicationDelegate {
 
     // The panel grows with the agent list. The window is resized with it so it never blocks clicks below.
     func resize() {
-        hover.openH = baseH + opsHeight(ops) + 48
+        hover.openH = baseH + opsHeight(ops) + txHeight(tx) + 48
         place(on: screen ?? NSScreen.main ?? NSScreen.screens[0])
     }
 
@@ -726,14 +846,14 @@ final class App: NSObject, NSApplicationDelegate {
 
 // Awake --snapshot <file.png>: renders the open panel with live numbers to a PNG and exits. For checks and judges.
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--snapshot" {
-    let m = Model(), h = Hover(), ops = Ops()
+    let m = Model(), h = Hover(), ops = Ops(), tx = Transcriber()
     let (g, e) = Ops.load()
     if let g { ops.setForSnapshot(g) } else { FileHandle.standardError.write(Data((e ?? "load failed").utf8)); exit(1) }
     if let k = ProcessInfo.processInfo.environment["AWAKE_KILLING"] { ops.killing = k; ops.killWhy = ProcessInfo.processInfo.environment["AWAKE_KILL_WHY"] ?? "" }  // check: render the open why-field
     h.expanded = true; h.notch = CGSize(width: 200, height: 32); h.hasNotch = true
-    h.openH = baseH + opsHeight(ops) + 48
+    h.openH = baseH + opsHeight(ops) + txHeight(tx) + 48
     MainActor.assumeIsolated {
-        let r = ImageRenderer(content: NotchView(m: m, h: h, ops: ops).environment(\.colorScheme, .dark).background(Color(white: 0.2)))
+        let r = ImageRenderer(content: NotchView(m: m, h: h, ops: ops, tx: tx).environment(\.colorScheme, .dark).background(Color(white: 0.2)))
         r.scale = 2
         guard let cg = r.cgImage, let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else { exit(1) }
         try! png.write(to: URL(fileURLWithPath: CommandLine.arguments[2]))
@@ -751,6 +871,18 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--card" {
     if rest.first == "--kill" { ops.killWhy = rest.dropFirst().joined(separator: " "); ops.kill(id) } else { ops.card(id, rest) }  // same path as Confirm kill
     while ops.cardBusy.contains(id) { RunLoop.main.run(until: Date().addingTimeInterval(0.2)) }
     print(ops.cardMsg[id] ?? "no message"); exit(0)
+}
+
+// Awake --transcribe <file> [--speakers] [--lang no|en|auto]: runs the same Transcriber the panel button runs, prints the
+// status lines it would show and the output paths, and exits. For checks.
+if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--transcribe" {
+    let tx = Transcriber(), a = Array(CommandLine.arguments.dropFirst(3))
+    tx.speakers = a.contains("--speakers"); if let i = a.firstIndex(of: "--lang"), i + 1 < a.count { tx.lang = a[i + 1] }
+    var last = ""
+    tx.run(CommandLine.arguments[2])
+    while tx.running { RunLoop.main.run(until: Date().addingTimeInterval(0.2)); if let s = tx.statusLine, s != last { last = s; print(s) } }
+    print(tx.statusLine ?? "no status"); tx.outputs.forEach { print($0) }
+    exit(tx.error == nil && tx.outputs.count == 3 ? 0 : 1)
 }
 
 let app = NSApplication.shared
