@@ -8,6 +8,7 @@ import IOKit.pwr_mgt
 import IOKit.ps
 import ServiceManagement
 import UniformTypeIdentifiers
+import AVFoundation
 
 // MARK: - Sleep state
 
@@ -298,12 +299,12 @@ final class Transcriber: ObservableObject {
     @Published var dropping = false
     var onChange: (() -> Void)?
 
-    func run(_ path: String) {
+    func run(_ path: String, speakersOverride: Bool? = nil, langOverride: String? = nil) {
         guard !running, FileManager.default.fileExists(atPath: path) else { NSSound.beep(); return }
         running = true; pct = 0; phase = "starting"; file = path; outputs = []; error = nil; onChange?()
         let p = Process(), out = Pipe(), err = Pipe()
         p.executableURL = URL(fileURLWithPath: Transcriber.cli)
-        p.arguments = [path, "--lang", lang] + (speakers ? ["--speakers"] : [])
+        p.arguments = [path, "--lang", langOverride ?? lang] + ((speakersOverride ?? speakers) ? ["--speakers"] : [])
         // A GUI app gets a bare PATH; whisper-cli and ffmpeg live in Homebrew.
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
@@ -367,6 +368,83 @@ final class Transcriber: ObservableObject {
     }
 }
 
+// MARK: - Record (26 Nov 2026, "no its for transcribing meetings in person")
+// Rule: Awake records from the microphone ONLY when Nikolai presses Record in the panel. No CLI flag, no URL, no timer,
+// no agent and no AppleScript can start it. check-record.sh fails if startFromRecordButton() gets a second caller.
+// Stops on Stop, on sleep, on screen lock, on quit, and after 3 h. The file stays in ~/Documents/Meetings.
+
+final class Recorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
+    static let cap: TimeInterval = 3 * 3600
+    static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Meetings")
+    @Published private(set) var on = false
+    @Published private(set) var elapsed: TimeInterval = 0
+    @Published private(set) var note: String?
+    private var rec: AVAudioRecorder?
+    private var tick: Timer?
+    private var hold: IOPMAssertionID = 0
+    var onChange: (() -> Void)?
+    var onFinished: ((URL) -> Void)?   // runs transcribe on the file
+
+    override init() {
+        super.init()
+        let ws = NSWorkspace.shared.notificationCenter
+        for n in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in self?.stop("sleep") }
+        }
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in self?.stop("lock") }
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in self?.stop("quit") }
+    }
+
+    // The only way to start. Called from the Record button and nowhere else (check-record.sh).
+    func startFromRecordButton() {
+        guard !on else { return }
+        AVCaptureDevice.requestAccess(for: .audio) { ok in   // macOS asks once, on the first press
+            DispatchQueue.main.async {
+                guard ok else { self.note = "Microphone access denied. System Settings > Privacy > Microphone > Awake"; self.onChange?(); return }
+                self.begin()
+            }
+        }
+    }
+
+    private func begin() {
+        try? FileManager.default.createDirectory(at: Recorder.dir, withIntermediateDirectories: true)
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd-HHmmss"
+        let url = Recorder.dir.appendingPathComponent(f.string(from: Date()) + ".m4a")
+        let settings: [String: Any] = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 32000]
+        guard let r = try? AVAudioRecorder(url: url, settings: settings) else { note = "Could not open the recorder"; onChange?(); return }
+        r.delegate = self
+        guard r.record(forDuration: Recorder.cap) else { note = "Recording did not start"; onChange?(); return }
+        rec = r; on = true; elapsed = 0; note = nil
+        // An idle display sleep or auto-lock would stop a long meeting, so the screen stays on while recording.
+        // A lock or sleep he triggers himself still stops it.
+        if IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                       "Awake: recording a meeting" as CFString, &hold) != kIOReturnSuccess { hold = 0 }
+        tick = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self, let r = self.rec else { return }
+            self.elapsed = r.currentTime; self.onChange?()
+        }
+        onChange?()
+    }
+
+    func stop(_ why: String = "stop") {
+        guard on, let r = rec else { return }
+        note = why == "stop" ? nil : "Stopped: \(why)"
+        r.stop()   // the delegate finishes the file and hands it on
+    }
+
+    func audioRecorderDidFinishRecording(_ r: AVAudioRecorder, successfully ok: Bool) {
+        DispatchQueue.main.async {
+            if self.note == nil && self.elapsed >= Recorder.cap - 5 { self.note = "Stopped: 3 h cap" }
+            if self.hold != 0 { IOPMAssertionRelease(self.hold); self.hold = 0 }
+            self.tick?.invalidate(); self.tick = nil; self.rec = nil; self.on = false
+            self.onChange?()
+            if ok { self.onFinished?(r.url) } else { self.note = "Recording failed" }
+        }
+    }
+
+    var clock: String { let s = Int(elapsed); return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60) }
+}
+
 // MARK: - Notch panel
 
 final class Hover: ObservableObject {
@@ -378,7 +456,7 @@ final class Hover: ObservableObject {
 
 let openW: CGFloat = 400
 let baseH: CGFloat = 176      // the sleep controls
-func txHeight(_ tx: Transcriber) -> CGFloat { 26 + 14 + (tx.statusLine == nil ? 0 : rowH) }   // the transcribe row(s) + spacing
+func txHeight(_ tx: Transcriber, _ rec: Recorder) -> CGFloat { 26 + 14 + (tx.statusLine == nil && rec.note == nil ? 0 : rowH) }   // the transcribe row(s) + spacing
 let rowH: CGFloat = 20
 func opsHeight(_ ops: Ops) -> CGFloat {
     guard let g = ops.g else { return 30 }
@@ -394,6 +472,7 @@ struct NotchView: View {
     @ObservedObject var h: Hover
     @ObservedObject var ops: Ops
     @ObservedObject var tx: Transcriber
+    @ObservedObject var rec: Recorder
     let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
     var body: some View {
@@ -424,6 +503,16 @@ struct NotchView: View {
         }
         .shadow(color: .black.opacity(h.expanded ? 0.35 : 0), radius: 16, y: 6)
         .opacity(h.expanded || h.hasNotch ? 1 : 0)
+        .overlay(alignment: .top) {
+            // Always visible while recording, also on a Mac without a notch: red dot + timer under the notch.
+            if !h.expanded && rec.on {
+                HStack(spacing: 5) {
+                    Circle().fill(Color.red).frame(width: 8, height: 8)
+                    Text(rec.clock).font(.system(size: 11, weight: .semibold).monospacedDigit()).foregroundStyle(.white)
+                }.padding(.horizontal, 8).frame(height: 18).background(Capsule().fill(Color.black))
+                    .offset(y: h.notch.height + 4)
+            }
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .frame(width: openW + 20, height: h.openH + 20, alignment: .top)
         .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.82), value: h.expanded)
@@ -437,11 +526,18 @@ struct NotchView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Button(action: tx.pick) {
-                    Label(tx.dropping ? "Drop to transcribe" : "Transcribe file...", systemImage: "waveform")
+                    Label(tx.dropping ? "Drop file" : "Transcribe...", systemImage: "waveform")
                         .font(.system(size: 11, weight: .semibold)).foregroundStyle(tx.dropping ? Color.black : .white)
                         .padding(.horizontal, 9).frame(height: 22)
                         .background(Capsule().fill(tx.dropping ? Color.orange : Color.white.opacity(0.12)))
                 }.buttonStyle(.plain).disabled(tx.running).help("Pick an audio or video file, or drop one on this panel. Runs on this Mac. Never uses the microphone.")
+                Button { rec.on ? rec.stop() : rec.startFromRecordButton() } label: {
+                    Label(rec.on ? "Stop \(rec.clock)" : "Record", systemImage: rec.on ? "stop.fill" : "record.circle")
+                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(rec.on ? Color.white : .red)
+                        .padding(.horizontal, 9).frame(height: 22)
+                        .background(Capsule().fill(rec.on ? Color.red : Color.white.opacity(0.12)))
+                }.buttonStyle(.plain).disabled(tx.running && !rec.on)
+                    .help(rec.on ? "Stops and transcribes with speakers" : "Records this meeting from the microphone until you press Stop (3 h cap, stops on sleep or lock). Saved in ~/Documents/Meetings. Nothing leaves the Mac.")
                 pill("Speakers", tx.speakers) { tx.speakers.toggle() }
                 Button { tx.lang = ["auto": "no", "no": "en", "en": "auto"][tx.lang] ?? "auto" } label: {
                     Text("Lang: \(tx.lang)").font(.system(size: 11)).foregroundStyle(.secondary)
@@ -453,7 +549,7 @@ struct NotchView: View {
                     cardButton("Finder", "folder", .white, false, help: "Shows the .txt, .srt and .json in Finder") { tx.reveal() }
                 }
             }.frame(height: 26)
-            if let s = tx.statusLine {
+            if let s = rec.note ?? tx.statusLine {
                 Text(s).font(.system(size: 10)).foregroundStyle(tx.error != nil ? Color.red : .secondary).lineLimit(1).truncationMode(.middle)
                     .frame(height: rowH).help(tx.file ?? "")
             }
@@ -683,6 +779,7 @@ final class App: NSObject, NSApplicationDelegate {
     let hover = Hover()
     let ops = Ops()
     let tx = Transcriber()
+    let rec = Recorder()
     var opsTimer: Timer?
     var panel: Panel!
     var screen: NSScreen?
@@ -701,6 +798,14 @@ final class App: NSObject, NSApplicationDelegate {
     }()
     @objc func badgeClick() { pinUntil = Date().addingTimeInterval(8); setExpanded(true, why: "menubar-badge") }
     func updateBadge() {
+        if rec.on {   // recording wins the badge: red dot + timer, always visible
+            statusItem.isVisible = true
+            statusItem.button?.attributedTitle = NSAttributedString(string: " ● REC \(rec.clock) ", attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold), .foregroundColor: NSColor.white, .backgroundColor: NSColor.systemRed])
+            statusItem.button?.toolTip = "Awake is recording. Click to open the panel and press Stop."
+            return
+        }
+        statusItem.button?.toolTip = "Decision cards wait in Awake. Click to open."
         let n = ops.g?.cards.count ?? 0, oneOnOne = ops.g?.morning_new == true   // "1-1" shows until today's brief is opened
         statusItem.isVisible = n > 0 || oneOnOne
         guard n > 0 || oneOnOne else { return }
@@ -743,9 +848,11 @@ final class App: NSObject, NSApplicationDelegate {
         panel.isOpaque = false
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
-        panel.contentView = NSHostingView(rootView: NotchView(m: model, h: hover, ops: ops, tx: tx))
+        panel.contentView = NSHostingView(rootView: NotchView(m: model, h: hover, ops: ops, tx: tx, rec: rec))
         ops.onChange = { [weak self] in self?.resize(); self?.updateBadge() }
         tx.onChange = { [weak self] in self?.resize() }
+        rec.onChange = { [weak self] in self?.resize(); self?.updateBadge() }
+        rec.onFinished = { [weak self] u in self?.tx.run(u.path, speakersOverride: true, langOverride: "auto") }
         NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
             guard let self, !self.hover.expanded else { return }
             let p = NSEvent.mouseLocation
@@ -785,7 +892,7 @@ final class App: NSObject, NSApplicationDelegate {
 
     // The panel grows with the agent list. The window is resized with it so it never blocks clicks below.
     func resize() {
-        hover.openH = baseH + opsHeight(ops) + txHeight(tx) + 48
+        hover.openH = baseH + opsHeight(ops) + txHeight(tx, rec) + 48
         place(on: screen ?? NSScreen.main ?? NSScreen.screens[0])
     }
 
@@ -846,14 +953,14 @@ final class App: NSObject, NSApplicationDelegate {
 
 // Awake --snapshot <file.png>: renders the open panel with live numbers to a PNG and exits. For checks and judges.
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--snapshot" {
-    let m = Model(), h = Hover(), ops = Ops(), tx = Transcriber()
+    let m = Model(), h = Hover(), ops = Ops(), tx = Transcriber(), rec = Recorder()
     let (g, e) = Ops.load()
     if let g { ops.setForSnapshot(g) } else { FileHandle.standardError.write(Data((e ?? "load failed").utf8)); exit(1) }
     if let k = ProcessInfo.processInfo.environment["AWAKE_KILLING"] { ops.killing = k; ops.killWhy = ProcessInfo.processInfo.environment["AWAKE_KILL_WHY"] ?? "" }  // check: render the open why-field
     h.expanded = true; h.notch = CGSize(width: 200, height: 32); h.hasNotch = true
-    h.openH = baseH + opsHeight(ops) + txHeight(tx) + 48
+    h.openH = baseH + opsHeight(ops) + txHeight(tx, rec) + 48
     MainActor.assumeIsolated {
-        let r = ImageRenderer(content: NotchView(m: m, h: h, ops: ops, tx: tx).environment(\.colorScheme, .dark).background(Color(white: 0.2)))
+        let r = ImageRenderer(content: NotchView(m: m, h: h, ops: ops, tx: tx, rec: rec).environment(\.colorScheme, .dark).background(Color(white: 0.2)))
         r.scale = 2
         guard let cg = r.cgImage, let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else { exit(1) }
         try! png.write(to: URL(fileURLWithPath: CommandLine.arguments[2]))
@@ -877,9 +984,9 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--card" {
 // status lines it would show and the output paths, and exits. For checks.
 if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--transcribe" {
     let tx = Transcriber(), a = Array(CommandLine.arguments.dropFirst(3))
-    tx.speakers = a.contains("--speakers"); if let i = a.firstIndex(of: "--lang"), i + 1 < a.count { tx.lang = a[i + 1] }
+    let lang = a.firstIndex(of: "--lang").flatMap { $0 + 1 < a.count ? a[$0 + 1] : nil } ?? "auto"
     var last = ""
-    tx.run(CommandLine.arguments[2])
+    tx.run(CommandLine.arguments[2], speakersOverride: a.contains("--speakers"), langOverride: lang)   // does not touch his saved toggles
     while tx.running { RunLoop.main.run(until: Date().addingTimeInterval(0.2)); if let s = tx.statusLine, s != last { last = s; print(s) } }
     print(tx.statusLine ?? "no status"); tx.outputs.forEach { print($0) }
     exit(tx.error == nil && tx.outputs.count == 3 ? 0 : 1)
