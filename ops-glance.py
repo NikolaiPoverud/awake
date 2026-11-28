@@ -1,117 +1,92 @@
 #!/usr/bin/python3
 # Owner: Nikolai Poverud
-# ops-glance.py: the numbers for the Awake notch panel (zero-base 25 Nov 2026). Reads live files only, writes nothing, prints one JSON object.
-# Sources (OPS = $OPS_DIR or ~/.claude/ops):
-#   waiting      board.jsonl, last line per id: status needs-nikolai or draft-ready, or class GATE with status open. Age = now - updated.
-#   names_you    board.jsonl: other items not done/parked whose next starts with "Nikolai" (the rest of the 08:15 digest "Waiting on you").
-#   dispatch     PAUSE-DISPATCH, launchctl list com.catalystone.ops-dispatch, dispatch/dispatch.log (last line), dispatch/locks,
-#                dispatch/runs.jsonl (local today), caps parsed from bin/dispatch, StartInterval from the LaunchAgent plist.
-#   launchd      launchctl list: every com.catalystone.* job whose last exit status is not 0. Log = StandardErrorPath of its plist.
-#   closed_today board.jsonl: status done or draft-ready, updated today (local), evidence carries "judge PASS".
-#   cards        cards/<id>.json with state open, queued or failed (queue design 25 Nov): type, summary, what Approve runs, body file,
-#                age, last error. The panel's Approve / Edit / Kill buttons run CARD_APPROVE (bin/card-approve); max_cards from bin/_chat.py.
-# Check: ./check-status.sh (runs this on a fixture folder and asserts every number).
-import json, os, re, glob, plistlib, subprocess, datetime as dt
+# Record-first panel: board decisions, factory status and cached live AIDE health.
+# Cards remain available to the awake://card handler and --card. No dispatch or launchd reads.
+# Check: ./check-status.sh uses isolated fixture sources and cache.
+import json, os, re, glob, datetime as dt
+import urllib.request, urllib.error
+from pathlib import Path
 OPS = os.environ.get("OPS_DIR") or os.path.expanduser("~/.claude/ops")
-AGENTS = os.environ.get("LAUNCH_AGENTS") or os.path.expanduser("~/Library/LaunchAgents")
 P = lambda *a: os.path.join(OPS, *a)
 now = dt.datetime.now(dt.timezone.utc)
-today = dt.datetime.now().date()
-CLOSED = {"done", "parked", "parked-weekend", "dropped", "cancelled"}
-
 def ts(s):
     try: t = dt.datetime.fromisoformat((s or "").replace("Z", "+00:00"))
-    except ValueError: return None
+    except (ValueError, TypeError): return None
     return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
-def local_day(s):
-    t = ts(s); return t.astimezone().date() if t else None
 def ex(p): return p if p and os.path.isfile(p) else None
 short = lambda s, n: re.sub(r"\s+", " ", s or "").strip()[:n]
 
 board = {}
-for l in open(P("board.jsonl")):
-    try: i = json.loads(l)
-    except ValueError: continue
-    board[i.get("id")] = i   # last line per id wins (same as digest-daily.py)
-
-def target(i):
-    """The file to open for an item: its draft, the gate script or draft its next names, then the worker output, then the spec."""
-    iid, txt = i["id"], (i.get("next") or "") + " " + (i.get("evidence") or "")
-    if i.get("status") == "draft-ready" and ex(P("drafts", iid + ".md")): return P("drafts", iid + ".md")
-    for m in re.findall(r"drafts/[\w./-]+?\.md", i.get("next") or ""):
-        if ex(P(m)): return P(m)
-    for m in re.findall(r"[\w.-]+\.(?:sh|ps1)\b", i.get("next") or ""):
-        if ex(P("gate", "pending", m)): return P("gate", "pending", m)
-    for m in re.findall(r"gate/pending/[\w.-]+\.(?:sh|ps1)\b", txt):
-        if ex(P(m)): return P(m)
-    return ex(P("dispatch", "out", iid + ".md")) or ex(P("spec", iid + ".md"))
-
-wait = []
-for i in board.values():
-    kind = {"needs-nikolai": "needs you", "draft-ready": "yes?"}.get(i.get("status"))
-    if not kind and i.get("class") == "GATE" and i.get("status") == "open": kind = "gate"
-    if not kind: continue
-    u = ts(i.get("updated")) or ts(i.get("created"))
-    age_h = round((now - u).total_seconds() / 3600, 1) if u else None
-    text = i.get("next") or i.get("ask") or ""
-    if kind == "yes?": text = short(i.get("ask") or i.get("title") or text, 200)
-    wait.append({"id": i["id"], "kind": kind, "text": short(text, 200), "age_h": age_h, "open": target(i)})
-wait.sort(key=lambda w: -(w["age_h"] or 0))
-wids = {w["id"] for w in wait}
-names_you = sorted(i["id"] for i in board.values() if i.get("id") not in wids and i.get("status") not in CLOSED | {"card"}
-                   and re.match(r"(?i)^nikolai\b", i.get("next") or ""))
-
-# Dispatcher
-src = open(P("bin", "dispatch")).read() if ex(P("bin", "dispatch")) else ""
-m = re.search(r'MAX_LIVE, MAX_DAY, TTL_H, WORKER_USD, JUDGE_USD = (\d+), (\d+), \d+, "([\d.]+)", "([\d.]+)"', src)
-max_live, max_day, w_usd, j_usd = (int(m[1]), int(m[2]), float(m[3]), float(m[4])) if m else (None, None, None, None)
-ll = subprocess.run(["launchctl", "list"], capture_output=True, text=True).stdout.splitlines()
-jobs = {}
-for l in ll[1:]:
-    f = l.split("\t")
-    if len(f) == 3 and f[2].startswith("com.catalystone."): jobs[f[2]] = {"pid": f[0], "status": f[1]}
-def plist(label):
-    try: return plistlib.load(open(os.path.join(AGENTS, label + ".plist"), "rb"))
-    except (OSError, plistlib.InvalidFileException): return {}
-DL = "com.catalystone.ops-dispatch"
-interval = plist(DL).get("StartInterval")
-last_tick, last_line = None, ""
-if ex(P("dispatch", "dispatch.log")):
-    for l in open(P("dispatch", "dispatch.log")).readlines()[-50:]:
-        mm = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (.*)", l)
-        if mm: last_tick, last_line = dt.datetime.strptime(mm[1], "%Y-%m-%d %H:%M:%S").astimezone(), mm[2].strip()
-age_min = int((now - last_tick).total_seconds() // 60) if last_tick else None
-def alive(f):
-    try: os.kill(int(open(f).read().split()[0]), 0); return True
-    except (OSError, ValueError, IndexError): return False
-live = sum(1 for f in glob.glob(P("dispatch", "locks", "*")) if alive(f))
-starts, usd = 0, 0.0
-if ex(P("dispatch", "runs.jsonl")):
-    for l in open(P("dispatch", "runs.jsonl")):
-        try: r = json.loads(l)
+with open(P("board.jsonl")) as source:
+    for line in source:
+        try: item = json.loads(line)
         except ValueError: continue
-        if local_day(r.get("ts")) != today: continue
-        if r.get("event") == "start": starts += 1
-        if r.get("event") == "end": usd += float(r.get("usd") or 0)
-paused = os.path.exists(P("PAUSE-DISPATCH"))
-cap = re.search(r"DAY_USD = (\d+)", open(P("bin", "_chat.py")).read()) if ex(P("bin", "_chat.py")) else None   # $/day hard stop (25 Nov 2026)
-loaded = DL in jobs
-stale = age_min is None or (interval is not None and age_min > interval / 60 * 1.5 + 5)
-dispatch = {"paused": paused, "loaded": loaded, "exit": jobs.get(DL, {}).get("status"), "ok": loaded and not stale and jobs.get(DL, {}).get("status") in ("0", "-"),
-            "last_tick": last_tick.strftime("%H:%M") if last_tick else None, "last_line": short(last_line, 120), "age_min": age_min,
-            "interval_min": interval // 60 if interval else None, "live": live, "max_live": max_live, "starts_today": starts, "max_day": max_day,
-            "usd_today": round(usd, 2), "usd_cap": float(cap[1]) if cap else (round(max_day * (w_usd + j_usd), 2) if m else None), "pause_file": P("PAUSE-DISPATCH"),
-            "log": ex(P("dispatch", "dispatch.log")), "runs": ex(P("dispatch", "runs.jsonl"))}
+        board[item.get("id")] = item
+waiting = [i for i in board.values() if i.get("status") in ("needs-nikolai", "draft-ready")
+           or (i.get("class") == "GATE" and i.get("status") == "open")]
+ages = [(now - u).total_seconds() / 3600 for i in waiting
+        if (u := ts(i.get("updated")) or ts(i.get("created"))) is not None]
+decisions = {"count": len(waiting), "oldest_h": round(max(ages), 1) if ages else None}
 
-failed = []
-for label, j in sorted(jobs.items()):
-    if j["status"] not in ("0", "-"):
-        pl = plist(label)
-        failed.append({"label": label.replace("com.catalystone.", ""), "status": j["status"],
-                       "log": ex(pl.get("StandardErrorPath")) or ex(pl.get("StandardOutPath"))})
+factory_file = Path(os.environ.get("STATUS_DIR") or os.path.expanduser("~/.claude/status")) / "pt-flow-v10.status"
+factory = {"state": "unknown", "label": "No status file", "story": None, "updated": None, "file": str(factory_file)}
+try:
+    lines = factory_file.read_text().splitlines()
+    phase = next((l.split(":", 1)[1].strip() for l in lines if l.lower().startswith("phase:")), "")
+    updated = next((l.split(":", 1)[1].strip() for l in lines if l.lower().startswith("updated:")), None)
+    state = "stopped" if phase.upper().startswith("STOP") else "running" if phase.upper().startswith(("RUNNING", "RUNS", "BUILDING", "WATCHING", "IN PROGRESS")) else "unknown"
+    story = re.search(r"[A-Z][A-Z0-9]+-\d+", phase)
+    factory.update(state=state, label={"stopped": "Stopped", "running": "Running"}.get(state, " ".join(phase.split()[:3])),
+                   story=story[0] if story else None, updated=updated)
+except FileNotFoundError:
+    pass
 
-closed = sorted(i["id"] for i in board.values() if i.get("status") in ("done", "draft-ready")
-                and local_day(i.get("updated")) == today and "judge PASS" in (i.get("evidence") or ""))
+def aide_live(body):
+    weeks = body.get("weeks")
+    problems = body.get("problems") or []
+    if body.get("ok") is False or problems:
+        return {"state": "problem", "label": "Problem", "detail": str(problems[0])[:60] if problems else "health check failed", "source": "live"}
+    if not weeks:
+        return {"state": "problem", "label": "Problem", "detail": "no week published", "source": "live"}
+    if body.get("ok") is True and weeks >= 1:
+        return {"state": "ready", "label": "Ready", "detail": f"{weeks} weeks live", "source": "live"}
+    raise ValueError("Invalid health response")
+
+def aide_status():
+    url = os.environ.get("AIDE_HEALTH_URL") or "https://delightful-ground-066cd3703.8.azurestaticapps.net/api/health"
+    cache = Path(os.environ.get("AWAKE_CACHE") or os.path.expanduser("~/Library/Caches/Awake")) / "aide.json"
+    try:
+        saved = json.loads(cache.read_text())
+        if saved["url"] == url and 0 <= now.timestamp() - saved["time"] < 600:
+            return aide_live(saved["body"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    try:
+        try: response = urllib.request.urlopen(url, timeout=4)
+        except urllib.error.HTTPError as error:
+            if error.code != 503: raise
+            response = error
+        with response:
+            body = json.load(response)
+        result = aide_live(body)
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps({"url": url, "time": now.timestamp(), "body": body}))
+        except OSError:
+            pass  # A read-only cache must not hide a successful live health read.
+        return result
+    except (OSError, ValueError, TypeError, AttributeError):
+        local = Path(os.environ.get("AIDE_LOCAL") or os.path.expanduser("~/.claude/ops/work/aide-ready/result.md"))
+        try:
+            for line in local.read_text().splitlines():
+                if "**YES" in line or "**NO" in line:
+                    ready = "**YES" in line
+                    date = dt.datetime.fromtimestamp(local.stat().st_mtime)
+                    return {"state": "ready" if ready else "problem", "label": "Ready" if ready else "Problem",
+                            "detail": f"local, {date.day} {date.strftime('%b')}", "source": "local"}
+        except OSError:
+            pass
+        return {"state": "unknown", "label": "Unknown", "detail": "no source", "source": "local"}
 
 cards = []
 for f in sorted(glob.glob(P("cards", "*.json"))):
@@ -127,14 +102,7 @@ for f in sorted(glob.glob(P("cards", "*.json"))):
                   "source": c.get("source_line"), "source_open": [p for p in c.get("source_open") or [] if ex(p)]})
 cards.sort(key=lambda c: -(c["age_h"] or 0))
 mc = re.search(r"MAX_CARDS = (\d+)", open(P("bin", "_chat.py")).read()) if ex(P("bin", "_chat.py")) else None
-wait = [w for w in wait if w["id"] not in {c["id"] for c in cards}]
 
-digest = ex(P("digest", today.isoformat() + ".md"))
-# Morning 1-1 (25 Nov 2026): today's brief page from bin/morning-brief.py (else the newest); new = today's page exists and has no .seen mark.
-morning = ex(P("morning", today.isoformat() + ".html")) or ex(P("morning", "latest.html"))
-morning_new = bool(ex(P("morning", today.isoformat() + ".html"))) and not os.path.exists(P("morning", today.isoformat() + ".seen"))
-print(json.dumps({"now": dt.datetime.now().strftime("%H:%M"), "waiting": wait, "names_you": names_you, "digest": digest,
-                  "morning": morning, "morning_new": morning_new,
-                  "board": P("board.jsonl"), "dispatch": dispatch, "launchd": {"jobs": len(jobs), "failed": failed},
-                  "closed_today": closed, "cards": cards, "max_cards": int(mc[1]) if mc else None,
-                  "card_approve": P("bin", "card-approve")}, ensure_ascii=False))
+print(json.dumps({"board": P("board.jsonl"), "cards": cards, "max_cards": int(mc[1]) if mc else None,
+                  "card_approve": P("bin", "card-approve"),
+                  "status": {"factory": factory, "decisions": decisions, "aide": aide_status()}}, ensure_ascii=False))

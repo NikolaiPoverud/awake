@@ -150,23 +150,17 @@ final class Model: ObservableObject {
     }
 }
 
-// MARK: - Ops glance (ops-glance.py reads the board, the dispatcher and launchd; zero-base 25 Nov 2026)
+// MARK: - Record-first status (board decisions, factory file and cached AIDE health)
 
 struct Glance: Decodable {
-    struct Item: Decodable { let id: String; let kind: String; let text: String; let age_h: Double?; let open: String? }
-    struct Dispatch: Decodable {
-        let paused: Bool; let loaded: Bool; let ok: Bool; let last_tick: String?; let age_min: Int?
-        let live: Int; let max_live: Int?; let starts_today: Int; let max_day: Int?
-        let usd_today: Double; let usd_cap: Double?; let pause_file: String; let log: String?; let runs: String?
-    }
-    struct Job: Decodable { let label: String; let status: String; let log: String? }
-    struct Launchd: Decodable { let jobs: Int; let failed: [Job] }
+    struct Factory: Decodable { let state: String; let label: String; let story: String?; let updated: String?; let file: String }
+    struct Decisions: Decodable { let count: Int; let oldest_h: Double? }
+    struct Aide: Decodable { let state: String; let label: String; let detail: String; let source: String }
+    struct Status: Decodable { let factory: Factory; let decisions: Decisions; let aide: Aide }
     struct Card: Decodable { let id: String; let type: String; let state: String; let summary: String; let does: String
                              let age_h: Double?; let error: String?; let open: String?
-                             let source: String?; let source_open: [String]? }   // dream cards: where the idea came from
-    let waiting: [Item]; let names_you: [String]; let digest: String?; let board: String
-    let morning: String?; let morning_new: Bool?   // Morning 1-1 brief (25 Nov 2026): today's page, and true until he opens it
-    let dispatch: Dispatch; let launchd: Launchd; let closed_today: [String]
+                             let source: String?; let source_open: [String]? }
+    let board: String; let status: Status
     let cards: [Card]; let max_cards: Int?; let card_approve: String
 }
 
@@ -205,22 +199,13 @@ final class Ops: ObservableObject {
 
     func setForSnapshot(_ g: Glance) { self.g = g }
 
-    // Decision cards (queue design 25 Nov 2026). A button runs bin/card-approve; his click is the approval (the script logs it).
+    // Cards remain available to the URL confirmation dialog and --card.
     @Published var cardBusy: Set<String> = []
-    @Published var armed: String? = nil
-    func arm(_ key: String) -> Bool {
-        if armed == key { armed = nil; return true }
-        armed = key
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in if self?.armed == key { self?.armed = nil } }
-        return false
-    }
     @Published var cardMsg: [String: String] = [:]
-    // Kill asks why inline (25 Nov 2026): the first click opens a text field in the panel, Confirm passes the text to --kill.
-    @Published var killing: String? = nil { didSet { DispatchQueue.main.async { self.onChange?() } } }   // the why-row needs panel height
     @Published var killWhy = ""
     static func killReason(_ why: String) -> String {
         let t = why.trimmingCharacters(in: .whitespacesAndNewlines); return t.isEmpty ? "no reason given" : t }
-    func kill(_ id: String) { let why = Ops.killReason(killWhy); killing = nil; killWhy = ""; card(id, ["--kill", why]) }
+    func kill(_ id: String) { let why = Ops.killReason(killWhy); killWhy = ""; card(id, ["--kill", why]) }
     func card(_ id: String, _ args: [String]) {
         guard let path = g?.card_approve, !cardBusy.contains(id) else { NSSound.beep(); return }
         cardBusy.insert(id); cardMsg[id] = args.isEmpty ? "approving..." : args[0] == "--kill" ? "killing..." : "opening..."
@@ -238,28 +223,15 @@ final class Ops: ObservableObject {
         }
     }
 
-    func togglePause() {
-        guard let d = g?.dispatch else { return }
-        let fm = FileManager.default
-        if d.paused { try? fm.removeItem(atPath: d.pause_file) }
-        else { fm.createFile(atPath: d.pause_file, contents: Data("Paused from Awake \(ISO8601DateFormatter().string(from: Date()))\n".utf8)) }
-        refresh()
-    }
-
-    // orange: something waits on him, or a launchd job failed. red: the dispatcher is down or stale, or the read failed.
     enum Alert { case none, orange, red }
     var alert: Alert {
-        guard let g else { return error == nil ? .none : .red }
-        if !g.dispatch.paused && !g.dispatch.ok { return .red }
-        if !g.cards.isEmpty || !g.waiting.isEmpty || !g.launchd.failed.isEmpty { return .orange }
+        if error != nil { return .red }
+        guard let g else { return .none }
+        if g.status.factory.state == "stopped" { return .red }
+        if g.status.decisions.count > 0 || g.status.aide.state == "problem" { return .orange }
         return .none
     }
-
-    var rows: Int { min(g?.waiting.count ?? 0, maxRows) }
 }
-
-let maxRows = 6
-let maxCardRows = 10   // = MAX_CARDS: every open card gets its buttons (25 Nov: "nothing that waits on him may lack a button")
 
 // Opens a file as text. A script is never run by a click.
 func openText(_ path: String?) {
@@ -270,21 +242,8 @@ func openText(_ path: String?) {
     try? p.run()
 }
 
-// Opens the Morning 1-1 page in the browser and marks today's brief as seen (<day>.seen next to it). No page: beep.
-func openMorning(_ path: String?) {
-    guard let path, FileManager.default.fileExists(atPath: path) else { NSSound.beep(); return }
-    let u = URL(fileURLWithPath: path).resolvingSymlinksInPath()
-    FileManager.default.createFile(atPath: u.deletingPathExtension().path + ".seen", contents: Data())
-    NSWorkspace.shared.open(u)
-}
-
-func ageText(_ h: Double?) -> String {
-    guard let h else { return "" }
-    return h < 1 ? "\(max(1, Int(h * 60))) m" : h < 48 ? "\(Int(h)) h" : "\(Int(h / 24)) d"
-}
-
 // MARK: - Transcribe (26 Nov 2026): runs ~/.claude/bin/transcribe on a file he drops or picks.
-// Files only. Awake never opens the microphone ("never listen to my mic again", 23 Nov). Everything runs on the Mac.
+// Transcription accepts files only; microphone capture belongs exclusively to the Record button below.
 
 final class Transcriber: ObservableObject {
     static let cli = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/bin/transcribe").path
@@ -378,6 +337,7 @@ final class Recorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
     static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Meetings")
     @Published private(set) var on = false
     @Published private(set) var elapsed: TimeInterval = 0
+    @Published private(set) var levels = Array(repeating: Float(-50), count: 20)
     @Published private(set) var note: String?
     private var rec: AVAudioRecorder?
     private var tick: Timer?
@@ -413,14 +373,18 @@ final class Recorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
         let settings: [String: Any] = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 32000]
         guard let r = try? AVAudioRecorder(url: url, settings: settings) else { note = "Could not open the recorder"; onChange?(); return }
         r.delegate = self
+        r.isMeteringEnabled = true
         guard r.record(forDuration: Recorder.cap) else { note = "Recording did not start"; onChange?(); return }
         rec = r; on = true; elapsed = 0; note = nil
+        levels = Array(repeating: -50, count: 20)
         // An idle display sleep or auto-lock would stop a long meeting, so the screen stays on while recording.
         // A lock or sleep he triggers himself still stops it.
         if IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
                                        "Awake: recording a meeting" as CFString, &hold) != kIOReturnSuccess { hold = 0 }
         tick = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self, let r = self.rec else { return }
+            r.updateMeters()
+            self.levels.removeFirst(); self.levels.append(r.averagePower(forChannel: 0))
             self.elapsed = r.currentTime; self.onChange?()
         }
         onChange?()
@@ -442,6 +406,7 @@ final class Recorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
         }
     }
 
+    var heroClock: String { let s = Int(elapsed); return String(format: "%02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) }
     var clock: String { let s = Int(elapsed); return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60) }
 }
 
@@ -455,16 +420,12 @@ final class Hover: ObservableObject {
 }
 
 let openW: CGFloat = 400
-let baseH: CGFloat = 176      // the sleep controls
-func txHeight(_ tx: Transcriber, _ rec: Recorder) -> CGFloat { 26 + 14 + (tx.statusLine == nil && rec.note == nil ? 0 : rowH) }   // the transcribe row(s) + spacing
+let statusHeight: CGFloat = 72
 let rowH: CGFloat = 20
-func opsHeight(_ ops: Ops) -> CGFloat {
-    guard let g = ops.g else { return 30 }
-    let more: CGFloat = g.waiting.count > maxRows || !g.names_you.isEmpty ? rowH : 0
-    let nc = min(g.cards.count, maxCardRows)
-    let ns = g.cards.prefix(maxCardRows).filter { $0.source != nil }.count
-    let cardsH: CGFloat = 24 + CGFloat(nc) * (2 * rowH + 6) + CGFloat(ns) * rowH + (ops.killing != nil ? rowH : 0) + (g.cards.count > maxCardRows ? rowH : 0) + 8
-    return cardsH + 24 + CGFloat(ops.rows) * rowH + more + 14 + 4 * rowH + 8
+// Same content geometry for the live panel and --snapshot, including the optional note.
+func panelHeight(_ notch: CGFloat, _ tx: Transcriber, _ rec: Recorder) -> CGFloat {
+    max(notch, 12) + 8 + statusHeight + 130 + 26
+        + (tx.statusLine == nil && rec.note == nil ? 0 : rowH) + 29 + 34 + 12 + 22 + 20
 }
 
 struct NotchView: View {
@@ -521,242 +482,157 @@ struct NotchView: View {
         .preferredColorScheme(.dark)
     }
 
-    // Transcribe a file he drops on the panel or picks. Files only, never the microphone.
+    func statusCell(_ key: String, _ value: String, _ sub: String, _ color: Color, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(key).font(.system(size: 11)).foregroundStyle(.secondary)
+                Text(value).font(.system(size: 15, weight: .semibold)).foregroundStyle(color)
+                Text(sub.isEmpty ? " " : sub).font(.system(size: 11)).foregroundStyle(.secondary)
+            }.lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 11).frame(width: (openW - 42) / 3, height: statusHeight)
+                .background(Color(red: 13 / 255, green: 13 / 255, blue: 15 / 255))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).help(sub)
+    }
+
+    var statusView: some View {
+        Group {
+            if let error = ops.error {
+                Text(error).font(.system(size: 12)).foregroundStyle(.red).lineLimit(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if let g = ops.g {
+                let f = g.status.factory, d = g.status.decisions, a = g.status.aide
+                HStack(spacing: 1) {
+                    statusCell("Factory", f.label, f.story.map { "on \($0)" } ?? "",
+                               f.state == "stopped" ? .red : f.state == "running" ? .green : .white) { openText(f.file) }
+                    statusCell("Decisions", d.count > 0 ? "\(d.count) open" : "None", decisionAge(d.oldest_h),
+                               d.count > 0 ? Color(nsColor: .systemYellow) : .green) { openText(g.board) }
+                    statusCell("AIDE", a.label, a.detail,
+                               a.state == "ready" ? .green : a.state == "problem" ? Color(nsColor: .systemYellow) : .white) {
+                        NSWorkspace.shared.open(URL(string: "https://delightful-ground-066cd3703.8.azurestaticapps.net")!)
+                    }
+                }.background(Color.white.opacity(0.15)).clipShape(RoundedRectangle(cornerRadius: 12))
+            } else {
+                Text("Reading status...").font(.system(size: 12)).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }.frame(height: statusHeight)
+    }
+
+    func decisionAge(_ hours: Double?) -> String {
+        guard let hours else { return "" }
+        let age = hours < 1 ? "\(max(1, Int(hours * 60))) m" : hours > 48 ? "\(Int(hours / 24)) d" : "\(Int(hours)) h"
+        return "oldest " + age
+    }
+
+    var recordHero: some View {
+        HStack(spacing: 20) {
+            Button { rec.on ? rec.stop() : rec.startFromRecordButton() } label: {
+                ZStack {
+                    Circle().fill(rec.on ? Color.red : Color.white.opacity(0.12))
+                    if rec.on {
+                        Circle().stroke(Color.red.opacity(0.22), lineWidth: 6).padding(-3)
+                        Circle().stroke(Color.red.opacity(0.08), lineWidth: 6).padding(-9)
+                        RoundedRectangle(cornerRadius: 6).fill(.white).frame(width: 26, height: 26)
+                    } else {
+                        Circle().stroke(Color.red, lineWidth: 2)
+                        Circle().fill(Color.red).frame(width: 30, height: 30)
+                    }
+                }.frame(width: 92, height: 92)
+            }.buttonStyle(.plain).disabled(tx.running && !rec.on)
+                .accessibilityLabel(rec.on ? "Stop" : "Record")
+                .help(rec.on ? "Stops and transcribes with speakers" : "Records from the microphone until Stop. 3 h cap; stops on sleep or lock. Stays on this Mac.")
+            VStack(alignment: .leading, spacing: rec.on ? 5 : 8) {
+                if rec.on {
+                    Text("● Recording from the mic").font(.system(size: 12, weight: .semibold)).foregroundStyle(.red)
+                    Text(rec.heroClock).font(.system(size: 40, weight: .light).monospacedDigit()).fixedSize()
+                    HStack(spacing: 2) {
+                        ForEach(rec.levels.indices, id: \.self) { index in
+                            Capsule().fill(Color.white.opacity(0.75)).frame(width: 3,
+                                height: CGFloat(3 + (min(0, max(-50, rec.levels[index])) + 50) / 50 * 19))
+                        }
+                    }.frame(height: 22)
+                    Text("Stop saves and transcribes with speakers. Stays on this Mac.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Record").font(.system(size: 20, weight: .semibold))
+                    Text("Records this meeting from the mic until you press Stop. 3 h cap. Stops on sleep or lock. Stays on this Mac.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.padding(.horizontal, 4).frame(height: 130)
+    }
+
     var txView: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Button(action: tx.pick) {
-                    Label(tx.dropping ? "Drop file" : "Transcribe...", systemImage: "waveform")
-                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(tx.dropping ? Color.black : .white)
-                        .padding(.horizontal, 9).frame(height: 22)
-                        .background(Capsule().fill(tx.dropping ? Color.orange : Color.white.opacity(0.12)))
-                }.buttonStyle(.plain).disabled(tx.running).help("Pick an audio or video file, or drop one on this panel. Runs on this Mac. Never uses the microphone.")
-                Button { rec.on ? rec.stop() : rec.startFromRecordButton() } label: {
-                    Label(rec.on ? "Stop \(rec.clock)" : "Record", systemImage: rec.on ? "stop.fill" : "record.circle")
-                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(rec.on ? Color.white : .red)
-                        .padding(.horizontal, 9).frame(height: 22)
-                        .background(Capsule().fill(rec.on ? Color.red : Color.white.opacity(0.12)))
-                }.buttonStyle(.plain).disabled(tx.running && !rec.on)
-                    .help(rec.on ? "Stops and transcribes with speakers" : "Records this meeting from the microphone until you press Stop (3 h cap, stops on sleep or lock). Saved in ~/Documents/Meetings. Nothing leaves the Mac.")
+            HStack(spacing: 6) {
+                Button(tx.dropping ? "Drop file" : "Transcribe file", action: tx.pick)
+                    .font(.system(size: 11, weight: .semibold)).padding(.horizontal, 8).frame(height: 22)
+                    .background(Capsule().fill(tx.dropping ? Color.orange : Color.white.opacity(0.12)))
+                    .foregroundStyle(tx.dropping ? .black : .white)
+                    .disabled(tx.running).help("Pick an audio or video file, or drop one on the panel.")
+                if !tx.outputs.isEmpty && !tx.running {
+                    Button("Copy", action: tx.copyText).help("Copies the transcript text")
+                    Button("Finder", action: tx.reveal).help("Shows the transcript files in Finder")
+                }
+                if tx.running { ProgressView(value: Double(tx.pct), total: 100).frame(width: 36) }
+                Spacer(minLength: 0)
                 pill("Speakers", tx.speakers) { tx.speakers.toggle() }
                 Button { tx.lang = ["auto": "no", "no": "en", "en": "auto"][tx.lang] ?? "auto" } label: {
-                    Text("Lang: \(tx.lang)").font(.system(size: 11)).foregroundStyle(.secondary)
-                }.buttonStyle(.plain).help("auto, no or en. Click to change.")
-                Spacer()
-                if tx.running { ProgressView(value: Double(tx.pct), total: 100).frame(width: 60) }
-                if !tx.outputs.isEmpty && !tx.running {
-                    cardButton("Copy", "doc.on.doc", .white, false, help: "Copies the transcript text") { tx.copyText() }
-                    cardButton("Finder", "folder", .white, false, help: "Shows the .txt, .srt and .json in Finder") { tx.reveal() }
-                }
-            }.frame(height: 26)
-            if let s = rec.note ?? tx.statusLine {
-                Text(s).font(.system(size: 10)).foregroundStyle(tx.error != nil ? Color.red : .secondary).lineLimit(1).truncationMode(.middle)
-                    .frame(height: rowH).help(tx.file ?? "")
+                    Text("Lang: \(tx.lang)").foregroundStyle(.secondary)
+                }.help("auto, no or en. Click to change.")
+            }.font(.system(size: 10)).buttonStyle(.plain).frame(height: 26)
+            if let note = rec.note ?? tx.statusLine {
+                Text(note).font(.system(size: 10)).foregroundStyle(tx.error != nil ? Color.red : .secondary)
+                    .lineLimit(1).truncationMode(.middle).frame(height: rowH).help(tx.file ?? "")
             }
         }
     }
 
-    // Approve and Kill need a second click within 4 s, so a pass of the pointer never sends.
-    var armed: String? { ops.armed }
-    func arm(_ key: String) -> Bool { ops.arm(key) }
-
-    func cardButton(_ title: String, _ icon: String, _ tint: Color, _ armedNow: Bool, help: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(armedNow ? "Sure?" : title, systemImage: icon).font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(armedNow ? Color.black : tint).padding(.horizontal, 7).frame(height: 18)
-                .background(Capsule().fill(armedNow ? tint : Color.white.opacity(0.12)))
-        }.buttonStyle(.plain).help(help)
-    }
-
-    func cardsView(_ g: Glance) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            let n = g.cards.count, cap = g.max_cards ?? 10
-            HStack(spacing: 6) {
-                Text(n == 0 ? "No cards to decide" : "\(n) card\(n == 1 ? "" : "s") to decide")
-                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(n == 0 ? Color.green : n >= cap ? .red : .orange)
-                Spacer()
-                Text("cap \(cap)" + (n >= cap ? " · dispatch holds" : "")).font(.system(size: 11)).foregroundStyle(n >= cap ? .red : .secondary)
-            }.frame(height: 24)
-            ForEach(g.cards.prefix(maxCardRows), id: \.id) { c in
-                let busy = ops.cardBusy.contains(c.id)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(c.type).font(.system(size: 9, weight: .semibold)).foregroundStyle(.black)
-                            .padding(.horizontal, 5).frame(width: 74, height: 14).background(Capsule().fill(c.state == "failed" ? Color.red : Color.green))
-                        Text(c.id).font(.system(size: 11, weight: .medium).monospacedDigit()).frame(width: 40, alignment: .leading)
-                        Text(c.summary).font(.system(size: 11)).lineLimit(1).help(c.summary)
-                        Spacer(minLength: 4)
-                        Text(ageText(c.age_h)).font(.system(size: 10).monospacedDigit()).foregroundStyle(.secondary)
-                    }.frame(height: rowH)
-                    HStack(spacing: 6) {
-                        let note = ops.cardMsg[c.id] ?? c.error ?? (c.state == "queued" ? "approved, sends at 06:30" : "runs: " + c.does)
-                        Text(note).font(.system(size: 10)).foregroundStyle(c.error != nil && ops.cardMsg[c.id] == nil ? Color.red : .secondary)
-                            .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 4).help(note)
-                        if busy { ProgressView().controlSize(.mini) }
-                        cardButton("Approve", "checkmark", .green, armed == "a" + c.id, help: "Runs: \(c.does). Click twice. Re-judges first if the text changed.") {
-                            if arm("a" + c.id) { ops.card(c.id, []) } }.disabled(busy || c.state == "queued")
-                        cardButton("Edit", "pencil", .white, false, help: "Opens the text. Approve after an edit re-judges it.") { ops.card(c.id, ["--edit"]) }.disabled(busy)
-                        cardButton("Kill", "xmark", .red, false, help: "Asks why, then closes the card and drops the item.") {
-                            if ops.killing == c.id { ops.killing = nil } else { ops.killing = c.id; ops.killWhy = "" } }.disabled(busy)
-                    }.frame(height: rowH)
-                    if ops.killing == c.id {   // inline, not a pop-up: why? -> Confirm kill. Empty still kills ("no reason given").
-                        HStack(spacing: 6) {
-                            TextField("why? optional", text: $ops.killWhy).textFieldStyle(.roundedBorder).font(.system(size: 10))
-                                .onSubmit { ops.kill(c.id) }
-                            cardButton("Confirm kill", "xmark", .red, false, help: "Kills the card with this reason. The dream does not repropose it.") { ops.kill(c.id) }
-                            cardButton("Cancel", "arrow.uturn.left", .white, false, help: "Keeps the card.") { ops.killing = nil }
-                        }.frame(height: rowH).padding(.leading, 4)
-                    }
-                    if let src = c.source {   // one source line; a click opens the vault note(s)
-                        Button { for p in c.source_open ?? [] { NSWorkspace.shared.open(URL(fileURLWithPath: p)) } } label: {
-                            Text(src).font(.system(size: 10)).underline().foregroundStyle(Color.blue).lineLimit(1)
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 4)
-                        }.buttonStyle(.plain).help("Opens: " + (c.source_open ?? []).map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")).frame(height: rowH)
-                    }
-                }.padding(.bottom, 6)
-            }
-            if n > maxCardRows {
-                Text("+\(n - maxCardRows) more: card-approve --list").font(.system(size: 10)).foregroundStyle(.secondary).frame(height: rowH)
-            }
-            Divider().overlay(Color.white.opacity(0.15)).padding(.top, 2).padding(.bottom, 6)
-        }
-    }
-
-    // Three questions: what needs me now, is the machine healthy, what closed today.
-    var opsView: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if let g = ops.g {
-                cardsView(g)
-                let n = g.waiting.count
-                Button { openMorning(g.morning); ops.refresh() } label: {
-                    HStack(spacing: 6) {
-                        Text(n == 0 ? "Nothing waits on you" : "\(n) wait\(n == 1 ? "s" : "") on you" + (g.waiting.first?.age_h).map { " · oldest \(ageText($0))" }.orEmpty)
-                            .font(.system(size: 13, weight: .semibold)).foregroundStyle(n == 0 ? Color.green : .orange)
-                        Spacer()
-                        Text("Morning 1-1 ›").font(.system(size: 11, weight: g.morning_new == true ? .bold : .regular))
-                            .foregroundStyle(g.morning_new == true ? Color.orange : .secondary)
-                    }.frame(height: 24).contentShape(Rectangle())
-                }.buttonStyle(.plain).help("Opens today's Morning 1-1 brief (07:30). Type /morning-1-1 in Claude to walk it.")
-                ForEach(g.waiting.prefix(maxRows), id: \.id) { it in
-                    Button { openText(it.open) } label: {
-                        HStack(spacing: 6) {
-                            Text(it.kind).font(.system(size: 9, weight: .semibold)).foregroundStyle(.black)
-                                .padding(.horizontal, 5).frame(width: 62, height: 14)
-                                .background(Capsule().fill(it.kind == "yes?" ? Color.green : .orange))
-                            Text(it.id).font(.system(size: 11, weight: .medium).monospacedDigit()).frame(width: 36, alignment: .leading)
-                            Text(it.text).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                            Spacer(minLength: 4)
-                            Text(ageText(it.age_h)).font(.system(size: 10).monospacedDigit()).foregroundStyle(.secondary)
-                            Image(systemName: it.open == nil ? "minus" : "arrow.up.forward.square").font(.system(size: 10)).foregroundStyle(.secondary)
-                        }.frame(height: rowH).contentShape(Rectangle())
-                    }.buttonStyle(.plain).help(it.text + (it.open.map { "\nOpens " + $0 } ?? "\nNo file to open"))
-                }
-                if n > maxRows || !g.names_you.isEmpty {
-                    let more = max(0, n - maxRows)
-                    Button { openText(g.digest) } label: {
-                        Text((more > 0 ? "+\(more) more. " : "") + (g.names_you.isEmpty ? "" : "\(g.names_you.count) other board items name you as next step"))
-                            .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
-                            .frame(maxWidth: .infinity, minHeight: rowH, alignment: .leading).contentShape(Rectangle())
-                    }.buttonStyle(.plain).help(g.names_you.joined(separator: ", "))
-                }
-                Divider().overlay(Color.white.opacity(0.15)).padding(.vertical, 6)
-                machine(g)
-            } else {
-                Text(ops.error ?? "Reading ops status...")
-                    .font(.system(size: 12)).foregroundStyle(ops.error == nil ? Color.secondary : .red).lineLimit(1)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    func machine(_ g: Glance) -> some View {
-        let d = g.dispatch
-        let state = d.paused ? "paused" : !d.loaded ? "not loaded" : d.ok ? "on" : "stale"
-        let color: Color = d.paused ? .yellow : d.ok ? .green : .red
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Button { openText(d.log) } label: {
-                    HStack(spacing: 6) {
-                        Circle().fill(color).frame(width: 7, height: 7)
-                        Text("Dispatch \(state)").font(.system(size: 11, weight: .medium))
-                        Text("· last \(d.last_tick ?? "never") · \(d.live)/\(d.max_live.map(String.init) ?? "?") live")
-                            .font(.system(size: 11)).foregroundStyle(.secondary)
-                    }.contentShape(Rectangle())
-                }.buttonStyle(.plain).help("Opens dispatch.log")
-                Spacer()
-                Button(action: ops.togglePause) {
-                    Label(d.paused ? "Resume" : "Pause", systemImage: d.paused ? "play.fill" : "pause.fill")
-                        .font(.system(size: 10, weight: .medium)).padding(.horizontal, 8).frame(height: 18)
-                        .background(Capsule().fill(Color.white.opacity(0.12)))
-                }.buttonStyle(.plain).help(d.paused ? "Removes PAUSE-DISPATCH" : "Creates PAUSE-DISPATCH (the kill switch)")
-            }.frame(height: rowH)
-            line(d.usd_cap.map { d.usd_today > $0 * 0.8 } ?? false ? .orange : .green,
-                 String(format: "Today $%.2f", d.usd_today) + (d.usd_cap.map { String(format: " of $%.0f cap", $0) } ?? "")
-                 + " · \(d.starts_today)/\(d.max_day.map(String.init) ?? "?") starts", d.runs)
-            let f = g.launchd.failed
-            line(f.isEmpty ? .green : .red, f.isEmpty ? "launchd: \(g.launchd.jobs) jobs OK"
-                 : "launchd: \(f.count) failed: " + f.map { "\($0.label) (\($0.status))" }.joined(separator: ", "), f.first?.log)
-            line(g.closed_today.isEmpty ? .gray : .green, "Judge PASS today: \(g.closed_today.count)"
-                 + (g.closed_today.isEmpty ? "" : " · " + g.closed_today.joined(separator: ", ")), g.board)
-        }
-    }
-
-    func line(_ c: Color, _ text: String, _ path: String?) -> some View {
-        Button { if path != nil { openText(path) } } label: {
-            HStack(spacing: 6) {
-                Circle().fill(c).frame(width: 7, height: 7)
-                Text(text).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                Spacer()
-            }.frame(height: rowH).contentShape(Rectangle())
-        }.buttonStyle(.plain).disabled(path == nil).help(path.map { "Opens " + $0 } ?? "")
-    }
-
-    var content: some View {
-        VStack(spacing: 14) {
-            opsView
-            Divider().overlay(Color.white.opacity(0.15))
-            txView
-            HStack(spacing: 14) {
-                Button(action: m.toggle) {
-                    Image(systemName: m.isOn ? "cup.and.saucer.fill" : "cup.and.saucer")
-                        .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(m.isOn ? .black : .white)
-                        .frame(width: 48, height: 48)
-                        .background(Circle().fill(m.isOn ? Color.orange : Color.white.opacity(0.12)))
-                }
-                .buttonStyle(.plain)
-                .help(m.isOn ? "Turn off" : "Keep awake")
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(m.isOn ? "Awake" : m.claudeHolds ? "Awake with Claude" : "Off").font(.system(size: 15, weight: .semibold))
-                    Text(m.statusText).font(.system(size: 12)).foregroundStyle(.secondary)
-                }
-                Spacer()
-                if let b = m.battery {
-                    Label("\(b)%", systemImage: b <= 20 ? "battery.25" : "battery.75")
-                        .font(.system(size: 11)).foregroundStyle(b <= 20 ? .red : .secondary)
-                }
-            }
-            HStack(spacing: 6) {
+    var awakeRow: some View {
+        HStack(spacing: 6) {
+            Button(action: m.toggle) {
+                Image(systemName: m.isOn ? "cup.and.saucer.fill" : "cup.and.saucer")
+                    .font(.system(size: 15, weight: .medium)).foregroundStyle(m.isOn ? .black : .white)
+                    .frame(width: 30, height: 30)
+                    .background(Circle().fill(m.isOn ? Color.orange : Color.white.opacity(0.12)))
+            }.buttonStyle(.plain).help(m.isOn ? "Turn off" : "Keep awake")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(m.isOn ? "Awake" : m.claudeHolds ? "Awake with Claude" : "Off")
+                    .font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                Text(m.statusText).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+            }.frame(maxWidth: .infinity, alignment: .leading).help(m.statusText)
+            HStack(spacing: 0) {
                 ForEach([(nil, "∞"), (15, "15m"), (30, "30m"), (60, "1h"), (120, "2h"), (240, "4h")], id: \.1) { mins, label in
                     let selected = m.isOn && m.minutes == mins
                     Button { m.start(minutes: mins) } label: {
-                        Text(label).font(.system(size: 12, weight: .medium))
-                            .frame(maxWidth: .infinity, minHeight: 26)
-                            .background(Capsule().fill(selected ? Color.orange : Color.white.opacity(0.1)))
-                            .foregroundStyle(selected ? .black : .white)
-                    }
-                    .buttonStyle(.plain)
+                        Text(label).font(.system(size: 11, weight: .medium)).frame(width: 28, height: 24)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Color.orange : .clear))
+                            .foregroundStyle(selected ? .black : .secondary)
+                    }.buttonStyle(.plain)
                 }
-            }
-            HStack(spacing: 14) {
+            }.padding(2).background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.07)))
+        }.frame(height: 34)
+    }
+
+    var content: some View {
+        VStack(spacing: 0) {
+            statusView
+            recordHero
+            txView
+            Divider().overlay(Color.white.opacity(0.15)).frame(height: 1).padding(.vertical, 14)
+            awakeRow
+            HStack(spacing: 8) {
                 pill("With Claude", m.withClaude) { m.withClaude.toggle() }
                 pill("Display on", m.keepDisplay) { m.keepDisplay.toggle() }
                 pill("At login", m.openAtLogin) { m.toggleLogin() }
-                Spacer()
-                Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.plain)
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-            }
-        }
+                if let battery = m.battery {
+                    Text("\(battery)%").font(.system(size: 11)).foregroundStyle(battery <= 20 ? .red : .secondary)
+                }
+                Spacer(minLength: 0)
+                Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.secondary)
+            }.frame(height: 22).padding(.top, 12)
+        }.padding(.bottom, 20)
     }
 
     func pill(_ title: String, _ on: Bool, _ action: @escaping () -> Void) -> some View {
@@ -767,8 +643,6 @@ struct NotchView: View {
         .buttonStyle(.plain)
     }
 }
-
-extension Optional where Wrapped == String { var orEmpty: String { self ?? "" } }
 
 final class Panel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -788,37 +662,21 @@ final class App: NSObject, NSApplicationDelegate {
     var dwellStart: Date?
     var pinUntil = Date.distantPast    // a menu-bar click keeps the panel open 8 s, so the pointer can travel to it
 
-    // Menu-bar badge (25 Nov 2026, "how do I get noticed"): an orange count while decision cards are open, hidden at 0.
-    // No pop-up and no sound (his 17 Nov rule). A click opens the notch panel.
+    // The menu-bar item is visible only during microphone recording. A click opens the panel.
     lazy var statusItem: NSStatusItem = {
         let s = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        s.isVisible = false
         s.button?.target = self; s.button?.action = #selector(badgeClick)
-        s.button?.toolTip = "Decision cards wait in Awake. Click to open."
         return s
     }()
-    @objc func badgeClick() { pinUntil = Date().addingTimeInterval(8); setExpanded(true, why: "menubar-badge") }
+    @objc func badgeClick() { pinUntil = Date().addingTimeInterval(8); setExpanded(true, why: "menubar-recording") }
     func updateBadge() {
-        if rec.on {   // recording wins the badge: red dot + timer, always visible
-            statusItem.isVisible = true
-            statusItem.button?.attributedTitle = NSAttributedString(string: " ● REC \(rec.clock) ", attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold), .foregroundColor: NSColor.white, .backgroundColor: NSColor.systemRed])
-            statusItem.button?.toolTip = "Awake is recording. Click to open the panel and press Stop."
-            return
-        }
-        statusItem.button?.toolTip = "Decision cards wait in Awake. Click to open."
-        let n = ops.g?.cards.count ?? 0, oneOnOne = ops.g?.morning_new == true   // "1-1" shows until today's brief is opened
-        statusItem.isVisible = n > 0 || oneOnOne
-        guard n > 0 || oneOnOne else { return }
-        let failed = ops.g?.cards.contains { $0.state == "failed" } ?? false
-        statusItem.button?.attributedTitle = NSAttributedString(string: oneOnOne ? (n > 0 ? " 1-1 · \(n) " : " 1-1 ") : " \(n) ", attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold), .foregroundColor: NSColor.black,
-            .backgroundColor: failed ? NSColor.systemRed : NSColor.systemOrange])
-        // Proof for checks (no screen recording here): the badge's own window frame, written once per change of count.
-        let f = statusItem.button?.window?.frame ?? .zero, line = "badge \(n) visible=\(statusItem.isVisible) frame=\(Int(f.minX)),\(Int(f.minY)) \(Int(f.width))x\(Int(f.height))\n"
-        if line != lastBadge { lastBadge = line
-            try? Data(line.utf8).write(to: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Awake-badge.log")) }
+        statusItem.isVisible = rec.on
+        guard rec.on else { return }
+        statusItem.button?.attributedTitle = NSAttributedString(string: " ● REC \(rec.clock) ", attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold), .foregroundColor: NSColor.white, .backgroundColor: NSColor.systemRed])
+        statusItem.button?.toolTip = "Awake is recording. Click to open the panel and press Stop."
     }
-    var lastBadge = ""
 
     // awake://card/<id>/approve|kill (the Approve / Kill links in the Morning 1-1 page). A link never acts on its own:
     // Awake shows the card and asks once; only his click in that dialog runs card-approve (any web page could open the link).
@@ -885,14 +743,15 @@ final class App: NSObject, NSApplicationDelegate {
         hover.hasNotch = s.safeAreaInsets.top > 0 && left > 0
         hover.notch = hover.hasNotch ? CGSize(width: s.frame.width - left - right, height: s.safeAreaInsets.top)
                                      : CGSize(width: 200, height: 0)
+        hover.openH = panelHeight(hover.notch.height, tx, rec)
         let f = s.frame
         panel.setFrame(NSRect(x: f.midX - (openW + 20) / 2, y: f.maxY - (hover.openH + 20),
                               width: openW + 20, height: hover.openH + 20), display: true)
     }
 
-    // The panel grows with the agent list. The window is resized with it so it never blocks clicks below.
+    // Fit the fixed status/record controls plus the optional transcription note.
     func resize() {
-        hover.openH = baseH + opsHeight(ops) + txHeight(tx, rec) + 48
+        hover.openH = panelHeight(hover.notch.height, tx, rec)
         place(on: screen ?? NSScreen.main ?? NSScreen.screens[0])
     }
 
@@ -956,9 +815,8 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--snapshot" {
     let m = Model(), h = Hover(), ops = Ops(), tx = Transcriber(), rec = Recorder()
     let (g, e) = Ops.load()
     if let g { ops.setForSnapshot(g) } else { FileHandle.standardError.write(Data((e ?? "load failed").utf8)); exit(1) }
-    if let k = ProcessInfo.processInfo.environment["AWAKE_KILLING"] { ops.killing = k; ops.killWhy = ProcessInfo.processInfo.environment["AWAKE_KILL_WHY"] ?? "" }  // check: render the open why-field
     h.expanded = true; h.notch = CGSize(width: 200, height: 32); h.hasNotch = true
-    h.openH = baseH + opsHeight(ops) + txHeight(tx, rec) + 48
+    h.openH = panelHeight(h.notch.height, tx, rec)
     MainActor.assumeIsolated {
         let r = ImageRenderer(content: NotchView(m: m, h: h, ops: ops, tx: tx, rec: rec).environment(\.colorScheme, .dark).background(Color(white: 0.2)))
         r.scale = 2
@@ -968,14 +826,13 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--snapshot" {
     exit(0)
 }
 
-// Awake --card <id> [--edit | --kill [why]]: runs the same Ops.card call the card buttons run (Process, env, last output line), prints
-// the line the panel would show, and exits. For checks: the buttons themselves only add the second-click guard in front of this.
+// Awake --card <id> [--edit | --kill [why]]: retains the card command path and prints its final output line.
 if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--card" {
     let ops = Ops(), id = CommandLine.arguments[2], rest = Array(CommandLine.arguments.dropFirst(3))
     let (g, e) = Ops.load()
     guard let g else { FileHandle.standardError.write(Data((e ?? "load failed").utf8)); exit(1) }
     ops.setForSnapshot(g)
-    if rest.first == "--kill" { ops.killWhy = rest.dropFirst().joined(separator: " "); ops.kill(id) } else { ops.card(id, rest) }  // same path as Confirm kill
+    if rest.first == "--kill" { ops.killWhy = rest.dropFirst().joined(separator: " "); ops.kill(id) } else { ops.card(id, rest) }  // same card operation as the URL confirmation dialog
     while ops.cardBusy.contains(id) { RunLoop.main.run(until: Date().addingTimeInterval(0.2)) }
     print(ops.cardMsg[id] ?? "no message"); exit(0)
 }

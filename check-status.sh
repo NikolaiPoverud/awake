@@ -1,39 +1,112 @@
 #!/bin/sh
-# Fails if ops-glance.py counts wrong. Runs it on a throwaway ops folder with known items; never touches ~/.claude/ops.
-set -e
-T=$(mktemp -d); trap 'find "$T" -delete' EXIT
-mkdir -p "$T/bin" "$T/dispatch/locks" "$T/drafts" "$T/gate/pending" "$T/la" "$T/cards/B7"
-now=$(date -u +%FT%TZ); old=$(date -u -v-3H +%FT%TZ); y=$(date -u -v-2d +%FT%TZ)
-cat > "$T/board.jsonl" <<EOF
-{"id":"B1","status":"needs-nikolai","next":"run x.sh","updated":"$old"}
-{"id":"B2","status":"draft-ready","class":"DRAFT","ask":"draft for Jan","updated":"$now","evidence":"judge PASS: ok"}
-{"id":"B3","status":"open","class":"GATE","ask":"gate it","updated":"$now"}
-{"id":"B4","status":"blocked","next":"Nikolai: approve","updated":"$y"}
-{"id":"B5","status":"done","updated":"$now","evidence":"dispatch worker DONE, judge PASS: proof"}
-{"id":"B6","status":"done","updated":"$y","evidence":"judge PASS: old"}
-{"id":"B1","status":"needs-nikolai","next":"run x.sh, then drafts/B2.md","updated":"$old"}
-EOF
-echo 'MAX_LIVE, MAX_DAY, TTL_H, WORKER_USD, JUDGE_USD = 3, 10, 3, "2", "0.5"' > "$T/bin/dispatch"
-printf '{"ts": "%s", "event": "start", "id": "B5"}\n{"ts": "%s", "event": "end", "id": "B5", "usd": 1.25}\n{"ts": "%s", "event": "end", "id": "B6", "usd": 9}\n' "$now" "$now" "$y" > "$T/dispatch/runs.jsonl"
-echo "$(date '+%F %T') tick: 0 due" > "$T/dispatch/dispatch.log"
-echo "$$ $now" > "$T/dispatch/locks/B5"; echo "999999 $now" > "$T/dispatch/locks/B6"
-touch "$T/drafts/B2.md" "$T/gate/pending/x.sh" "$T/PAUSE-DISPATCH" "$T/cards/B7/1.md"
-printf 'MAX_CARDS = 10\nDAY_USD = 250\n' > "$T/bin/_chat.py"
-echo '{"id":"B1","state":"open","type":"other","summary":"card for B1","created":"'$old'","actions":[{"kind":"decision","text":"y"}]}' > "$T/cards/B1.json"
-echo '{"id":"B7","state":"open","type":"comms","summary":"Reply to Jan","created":"'$y'","actions":[{"kind":"teams_send_chat_message","body_file":"'$T'/cards/B7/1.md"},{"kind":"merge"}]}' > "$T/cards/B7.json"
-echo '{"id":"B8","state":"done","summary":"old"}' > "$T/cards/B8.json"
-OPS_DIR="$T" LAUNCH_AGENTS="$T/la" python3 "$(dirname "$0")/ops-glance.py" | python3 -c '
-import json, sys
-g = json.load(sys.stdin); d = g["dispatch"]; w = {i["id"]: i for i in g["waiting"]}
-assert sorted(w) == ["B2", "B3"], w                                     # B1 has a card: it shows as a card, not twice
-assert w["B2"]["open"].endswith("/drafts/B2.md") and w["B3"]["kind"] == "gate" and w["B3"]["open"] is None, w
-c = g["cards"]; assert [x["id"] for x in c] == ["B7", "B1"] and g["max_cards"] == 10, c   # open only, oldest first
-assert c[0]["does"] == "Teams chat, merge" and c[0]["open"].endswith("/cards/B7/1.md") and c[1]["open"].endswith("/cards/B1.json"), c
-assert g["card_approve"].endswith("/bin/card-approve")
-assert g["names_you"] == ["B4"], g["names_you"]
-assert g["closed_today"] == ["B2", "B5"], g["closed_today"]
-assert d["paused"] and d["starts_today"] == 1 and d["usd_today"] == 1.25 and d["usd_cap"] == 250 and d["max_day"] == 10, d
-assert d["live"] == 1 and d["max_live"] == 3 and d["age_min"] == 0, d
-assert isinstance(g["launchd"]["failed"], list)
-print("OK ops-glance: cards 2 (Approve/Edit/Kill), waiting 2, names_you 1, closed 2, $1.25 of $250, 1/10 starts, 1 live, paused")
-'
+# All inputs and cache are confined to a throwaway fixture. No real ops reads or network.
+set -eu
+cd "$(dirname "$0")"
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+export OPS_DIR="$T/ops" STATUS_DIR="$T/status" AIDE_HEALTH_URL="file://$T/health.json" AIDE_LOCAL="$T/local.md" AWAKE_CACHE="$T/cache"
+mkdir -p "$OPS_DIR/bin" "$OPS_DIR/cards" "$STATUS_DIR"
+python3 - <<'PY'
+import datetime as dt, json, os
+from pathlib import Path
+p = Path(os.environ['OPS_DIR']); t = p.parent
+now = dt.datetime.now(dt.timezone.utc)
+def ago(h): return (now - dt.timedelta(hours=h)).isoformat()
+items = [dict(id='B1', status='done', updated=ago(9)),
+         dict(id='B2', status='draft-ready', updated=ago(1)),
+         dict(id='B3', status='open', **{'class':'GATE'}, created=ago(2)),
+         dict(id='B4', status='blocked', updated=ago(8)),
+         dict(id='B5', status='done', updated=ago(8)),
+         dict(id='B1', status='needs-nikolai', updated=ago(3))]
+(p/'board.jsonl').write_text('\n'.join(map(json.dumps, items)))
+for ident, state, hours in [('B1','open',3), ('B7','open',48), ('B8','done',80)]:
+    (p/'cards'/f'{ident}.json').write_text(json.dumps(dict(id=ident,state=state,created=ago(hours),actions=[dict(kind='decision')])))
+(p/'bin/_chat.py').write_text('MAX_CARDS = 10\n')
+Path(os.environ['STATUS_DIR'], 'pt-flow-v10.status').write_text('phase: STOPPED on PTF10-93 (run 1 failure)\nupdated: yesterday\n')
+(t/'health.json').write_text(json.dumps(dict(ok=True,weeks=3,problems=[])))
+Path(os.environ['AIDE_LOCAL']).write_text('# x\n**NO.** text\n')
+PY
+python3 ops-glance.py > "$T/first.json"
+python3 - "$T/first.json" <<'PY'
+import json,sys
+from pathlib import Path
+g=json.load(open(sys.argv[1])); s=g['status']
+assert s['decisions']['count']==3 and 2.9 <= s['decisions']['oldest_h'] <= 3.1, s
+assert s['factory']['state']=='stopped' and s['factory']['story']=='PTF10-93' and s['factory']['updated']=='yesterday', s
+assert s['aide']==dict(state='ready',label='Ready',detail='3 weeks live',source='live'), s
+assert [c['id'] for c in g['cards']]==['B7','B1'] and g['max_cards']==10, g
+assert g['card_approve'].endswith('/bin/card-approve') and g['board'].endswith('/board.jsonl'), g
+assert set(g)=={'board','cards','max_cards','card_approve','status'}, g
+assert Path(__import__('os').environ['AWAKE_CACHE'],'aide.json').exists()
+print('OK status: 3 decisions, oldest 3 h; stopped PTF10-93; AIDE ready, 3 weeks live; cards open-only, oldest-first')
+PY
+# Cached live body survives a changed fixture for ten minutes.
+printf '{"ok":false,"weeks":3,"problems":["storage: x"]}' > "$T/health.json"
+python3 ops-glance.py > "$T/cached.json"
+python3 - "$T/cached.json" <<'PY'
+import json,sys
+assert json.load(open(sys.argv[1]))['status']['aide']['state']=='ready'
+print('OK AIDE: live result cached')
+PY
+rm "$AWAKE_CACHE/aide.json"
+printf 'phase: RUNNING PTF10-95\nupdated: now\n' > "$STATUS_DIR/pt-flow-v10.status"
+python3 ops-glance.py > "$T/problem.json"
+python3 - "$T/problem.json" <<'PY'
+import json,sys
+s=json.load(open(sys.argv[1]))['status']
+assert s['factory']['state']=='running' and s['factory']['story']=='PTF10-95', s
+assert s['aide']['state']=='problem' and s['aide']['detail']=='storage: x' and s['aide']['source']=='live', s
+print('OK status: running PTF10-95; AIDE problem storage: x')
+PY
+rm "$AWAKE_CACHE/aide.json"
+AIDE_HEALTH_URL=http://127.0.0.1:9/ python3 ops-glance.py > "$T/local.json"
+python3 - "$T/local.json" <<'PY'
+import json,sys,os
+from pathlib import Path
+s=json.load(open(sys.argv[1]))['status']['aide']
+assert s['state']=='problem' and s['source']=='local' and s['detail'].startswith('local, '), s
+assert not Path(os.environ['AWAKE_CACHE'],'aide.json').exists()
+print('OK AIDE: unreachable URL uses second-line local NO; fallback is never cached')
+PY
+# Zero weeks, missing sources and no decisions are explicit, not stale values.
+printf '{"ok":true,"weeks":0,"problems":[]}' > "$T/health.json"
+python3 ops-glance.py > "$T/zero.json"
+python3 - "$T/zero.json" <<'PY'
+import json,sys
+s=json.load(open(sys.argv[1]))['status']['aide']
+assert s['state']=='problem' and s['detail']=='no week published', s
+print('OK AIDE: zero weeks is a problem')
+PY
+rm "$AWAKE_CACHE/aide.json" "$AIDE_LOCAL" "$STATUS_DIR/pt-flow-v10.status"
+: > "$OPS_DIR/board.jsonl"
+AIDE_HEALTH_URL=http://127.0.0.1:9/ python3 ops-glance.py > "$T/missing.json"
+python3 - "$T/missing.json" <<'PY'
+import json,sys
+s=json.load(open(sys.argv[1]))['status']
+assert s['decisions']==dict(count=0,oldest_h=None), s
+assert s['factory']['state']=='unknown' and s['factory']['label']=='No status file', s
+assert s['aide']['state']=='unknown' and s['aide']['detail']=='no source', s
+print('OK status: missing sources unknown; no decisions has null age')
+PY
+# Exercise HTTP 503 and malformed JSON without a server or any external request.
+python3 - <<'PY'
+import contextlib, io, json, os, runpy, urllib.error
+from pathlib import Path
+from unittest.mock import patch
+root=Path(os.environ['OPS_DIR']).parent
+local=Path(os.environ['AIDE_LOCAL']); local.write_text('# x\n**YES.** verified locally\n')
+cache=Path(os.environ['AWAKE_CACHE'],'aide.json')
+def run(response):
+    cache.unlink(missing_ok=True)
+    output=io.StringIO()
+    with patch('urllib.request.urlopen', side_effect=response), contextlib.redirect_stdout(output):
+        runpy.run_path('ops-glance.py',run_name='__main__')
+    return json.loads(output.getvalue())['status']['aide']
+error=urllib.error.HTTPError(os.environ['AIDE_HEALTH_URL'],503,'unavailable',{},io.BytesIO(b'{"ok":false,"weeks":3,"problems":["storage: x"]}'))
+s=run(error)
+assert s==dict(state='problem',label='Problem',detail='storage: x',source='live'),s
+assert cache.exists()
+s=run(lambda *args,**kwargs: io.BytesIO(b'{bad json'))
+assert s['state']=='ready' and s['source']=='local' and not cache.exists(),s
+print('OK AIDE: HTTP 503 body read; bad JSON falls back to local YES without caching')
+PY
