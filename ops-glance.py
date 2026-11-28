@@ -34,7 +34,9 @@ try:
     lines = factory_file.read_text().splitlines()
     phase = next((l.split(":", 1)[1].strip() for l in lines if l.lower().startswith("phase:")), "")
     updated = next((l.split(":", 1)[1].strip() for l in lines if l.lower().startswith("updated:")), None)
-    state = "stopped" if phase.upper().startswith("STOP") else "running" if phase.upper().startswith(("RUNNING", "RUNS", "BUILDING", "WATCHING", "IN PROGRESS")) else "unknown"
+    # The state word can sit anywhere: "STOPPED on PTF10-93 (...)" or "PTF10-93 running (fline run ...)" (28 Nov live shape).
+    state = ("stopped" if re.search(r"\bSTOP", phase, re.I) else
+             "running" if re.search(r"\b(running|runs|building|watching|in progress)\b", phase, re.I) else "unknown")
     story = re.search(r"[A-Z][A-Z0-9]+-\d+", phase)
     factory.update(state=state, label={"stopped": "Stopped", "running": "Running"}.get(state, " ".join(phase.split()[:3])),
                    story=story[0] if story else None, updated=updated)

@@ -49,7 +49,7 @@ assert json.load(open(sys.argv[1]))['status']['aide']['state']=='ready'
 print('OK AIDE: live result cached')
 PY
 rm "$AWAKE_CACHE/aide.json"
-printf 'phase: RUNNING PTF10-95\nupdated: now\n' > "$STATUS_DIR/pt-flow-v10.status"
+printf 'phase: PTF10-95 running (fline run 46145498192, factory auto-merge)\nupdated: now\n' > "$STATUS_DIR/pt-flow-v10.status"
 python3 ops-glance.py > "$T/problem.json"
 python3 - "$T/problem.json" <<'PY'
 import json,sys
