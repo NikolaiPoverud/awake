@@ -20,6 +20,7 @@ final class Model: ObservableObject {
     @Published private(set) var onAC = false
     @Published private(set) var overnight = false
     @Published private(set) var overnightEnded = false
+    @Published private(set) var chargerHint = false
     @Published private(set) var isOn = false
     @Published private(set) var minutes: Int?          // nil = indefinitely
     @Published private(set) var endsAt: Date?
@@ -71,7 +72,7 @@ final class Model: ObservableObject {
     func startOvernight() {
         powerChanged()
         overnightEnded = false
-        guard onAC else { NSSound.beep(); return }
+        guard onAC else { chargerHint = true; return }
         stop()
         if IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
                                        IOPMAssertionLevel(kIOPMAssertionLevelOn),
@@ -79,18 +80,21 @@ final class Model: ObservableObject {
             assertion = 0; NSSound.beep(); return
         }
         endsAt = Self.nextOvernightEnd(after: Date())
+        chargerHint = false
         isOn = true
         overnight = true
     }
 
     func powerChanged() {
         onAC = Self.onACProvider()
+        if onAC { chargerHint = false }
         if overnight && !onAC { stop(); overnightEnded = true }
     }
 
     var batteryLow: Bool { (battery ?? 100) <= 20 }
 
     func start(minutes: Int?) {
+        chargerHint = false
         overnightEnded = false
         battery = Self.batteryPercentOnBattery()
         if batteryLow { NSSound.beep(); return }
@@ -104,6 +108,7 @@ final class Model: ObservableObject {
     }
 
     func stop() {
+        chargerHint = false
         overnightEnded = false
         overnight = false
         release()
@@ -198,6 +203,7 @@ final class Model: ObservableObject {
     var statusText: String {
         if overnight { return "Overnight until 07:00" }
         if overnightEnded && !isOn { return "Overnight ended. Charger unplugged" }
+        if chargerHint && !isOn { return "Plug in the charger" }
         if !isOn {
             if batteryLow { return "Off. Battery at 20% or less" }
             return claudeHolds ? "Claude is working. Screen can lock" : "Mac sleeps normally"
@@ -247,7 +253,8 @@ extension Model {
               && m.statusText == "Overnight ended. Charger unplugged" && holdsOvernight() == false,
               "(b) unplug handler releases assertion and shows ended status")
         m.startOvernight()
-        check(!m.isOn && !m.overnight && !m.overnightEnded && holdsOvernight() == false,
+        check(!m.isOn && !m.overnight && !m.overnightEnded && holdsOvernight() == false
+              && m.chargerHint && m.statusText == "Plug in the charger",
               "(c) battery start refused without an assertion")
         let iso = ISO8601DateFormatter()
         for (from, to) in [
@@ -733,7 +740,7 @@ struct NotchView: View {
                         .frame(width: 28, height: 24)
                         .background(RoundedRectangle(cornerRadius: 6).fill(m.isOn && m.overnight ? Color.orange : .clear))
                         .foregroundStyle(m.isOn && m.overnight ? .black : .secondary)
-                }.buttonStyle(.plain).disabled(!m.onAC).opacity(m.onAC ? 1 : 0.35)
+                }.buttonStyle(.plain).opacity(m.onAC ? 1 : 0.35)
                     .help(m.onAC ? "Overnight until 07:00" : "Plug in the charger")
                     .accessibilityLabel("Overnight")
             }.padding(2).background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.07)))
@@ -946,6 +953,9 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--snapshot" {
     if let fake = env["AWAKE_FAKE_AC"], ["0", "1"].contains(fake) { Model.onACProvider = { fake == "1" } }
     let m = Model(monitorPower: false), h = Hover(), ops = Ops(), tx = Transcriber(), rec = Recorder()
     if env["AWAKE_SNAPSHOT_STATE"] == "overnight" { m.startOvernight() }
+    if env["AWAKE_SNAPSHOT_STATE"] == "hint" {
+        Model.onACProvider = { false }; m.startOvernight()
+    }
     if env["AWAKE_SNAPSHOT_STATE"] == "ended" {
         Model.onACProvider = { true }; m.startOvernight()
         Model.onACProvider = { false }; m.powerChanged()
