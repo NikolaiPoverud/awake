@@ -12,7 +12,7 @@ Awake lives behind the notch. Move the pointer to the notch and a small panel dr
 - **Decision cards.** Cards live in `card-approve --list` and the Morning 1-1. The `awake://card` confirmation dialog and `--card` command remain available.
 
 - **With Claude.** While any Claude Code session works, the Mac does not sleep. The display still turns off and the screen still locks. When every session is idle or waits for your reply, Awake lets go.
-- **Manual mode.** Click the cup to keep the Mac awake until you turn it off, or pick 15 min, 30 min, 1 h, 2 h or 4 h.
+- **Manual mode.** Click the cup to keep the Mac awake until you turn it off, or pick 15 min, 30 min, 1 h, 2 h or 4 h. Overnight requires the charger, runs until 07:00 Oslo time, and ends when unplugged.
 - **Battery guard.** On battery at 20% or less, Awake turns itself off.
 - **Display on.** Choose if manual mode keeps the screen on too.
 

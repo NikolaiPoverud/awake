@@ -13,12 +13,19 @@ import AVFoundation
 // MARK: - Sleep state
 
 final class Model: ObservableObject {
+    static var onACProvider: () -> Bool = {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else { return false }
+        return IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String? == kIOPMACPowerKey
+    }
+    @Published private(set) var onAC = false
+    @Published private(set) var overnight = false
+    @Published private(set) var overnightEnded = false
     @Published private(set) var isOn = false
     @Published private(set) var minutes: Int?          // nil = indefinitely
     @Published private(set) var endsAt: Date?
     @Published private(set) var battery: Int?          // percent, only while on battery
     @Published var keepDisplay = UserDefaults.standard.object(forKey: "keepDisplay") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(keepDisplay, forKey: "keepDisplay"); if isOn { release(); acquire() } }
+        didSet { UserDefaults.standard.set(keepDisplay, forKey: "keepDisplay"); if isOn && !overnight { release(); acquire() } }
     }
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
     @Published var withClaude = UserDefaults.standard.object(forKey: "withClaude") as? Bool ?? true {
@@ -30,19 +37,65 @@ final class Model: ObservableObject {
     private var assertion: IOPMAssertionID = 0
     private var timer: Timer?
 
-    init() {
+    private var powerSource: CFRunLoopSource?
+
+    init(monitorPower: Bool = true) {
+        onAC = Self.onACProvider()
         battery = Self.batteryPercentOnBattery()
+        guard monitorPower else { return }
+        powerSource = IOPSNotificationCreateRunLoopSource({ context in
+            guard let context else { return }
+            let model = Unmanaged<Model>.fromOpaque(context).takeUnretainedValue()
+            model.powerChanged() // Source is registered on the main run loop.
+        }, Unmanaged.passUnretained(self).toOpaque())?.takeRetainedValue()
+        if let powerSource { CFRunLoopAddSource(CFRunLoopGetMain(), powerSource, .commonModes) }
         // Always tick, so the battery reading stays fresh even while off.
         timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in self?.tick() }
         tick()
     }
 
+    deinit {
+        timer?.invalidate()
+        if let powerSource { CFRunLoopSourceInvalidate(powerSource) }
+        if assertion != 0 { IOPMAssertionRelease(assertion) }
+        if claudeAssertion != 0 { IOPMAssertionRelease(claudeAssertion) }
+    }
+
+    static func nextOvernightEnd(after date: Date) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Oslo")!
+        return calendar.nextDate(after: date, matching: DateComponents(hour: 7, minute: 0, second: 0),
+                                 matchingPolicy: .nextTime)!
+    }
+
+    func startOvernight() {
+        powerChanged()
+        overnightEnded = false
+        guard onAC else { NSSound.beep(); return }
+        stop()
+        if IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                                       IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                       "Awake Overnight" as CFString, &assertion) != kIOReturnSuccess {
+            assertion = 0; NSSound.beep(); return
+        }
+        endsAt = Self.nextOvernightEnd(after: Date())
+        isOn = true
+        overnight = true
+    }
+
+    func powerChanged() {
+        onAC = Self.onACProvider()
+        if overnight && !onAC { stop(); overnightEnded = true }
+    }
+
     var batteryLow: Bool { (battery ?? 100) <= 20 }
 
     func start(minutes: Int?) {
+        overnightEnded = false
         battery = Self.batteryPercentOnBattery()
         if batteryLow { NSSound.beep(); return }
         release()
+        overnight = false
         acquire()
         guard assertion != 0 else { return }
         self.minutes = minutes
@@ -51,6 +104,8 @@ final class Model: ObservableObject {
     }
 
     func stop() {
+        overnightEnded = false
+        overnight = false
         release()
         isOn = false
         minutes = nil
@@ -66,6 +121,7 @@ final class Model: ObservableObject {
     }
 
     private func tick() {
+        powerChanged()
         battery = Self.batteryPercentOnBattery()
         updateClaude()
         guard isOn else { return }
@@ -140,6 +196,8 @@ final class Model: ObservableObject {
     }
 
     var statusText: String {
+        if overnight { return "Overnight until 07:00" }
+        if overnightEnded && !isOn { return "Overnight ended. Charger unplugged" }
         if !isOn {
             if batteryLow { return "Off. Battery at 20% or less" }
             return claudeHolds ? "Claude is working. Screen can lock" : "Mac sleeps normally"
@@ -147,6 +205,65 @@ final class Model: ObservableObject {
         guard let end = endsAt else { return "Awake until you turn it off" }
         let mins = max(1, Int(ceil(end.timeIntervalSinceNow / 60)))
         return mins >= 60 ? "\(mins / 60) h \(mins % 60) min left" : "\(mins) min left"
+    }
+}
+
+// Selftest queries the OS assertion table, not just the model's flags.
+extension Model {
+    static func checkOvernight() -> Bool {
+        var passed = true
+        func check(_ ok: Bool, _ label: String) { print("\(ok ? "OK" : "FAIL") \(label)"); passed = passed && ok }
+        func holdsOvernight() -> Bool? {
+            var table: Unmanaged<CFDictionary>?
+            guard IOPMCopyAssertionsByProcess(&table) == kIOReturnSuccess,
+                  let entries = table?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else { return nil }
+            return (entries[NSNumber(value: getpid())] ?? []).contains {
+                $0[kIOPMAssertionNameKey] as? String == "Awake Overnight"
+                    && $0[kIOPMAssertionTypeKey] as? String == kIOPMAssertionTypePreventUserIdleSystemSleep
+            }
+        }
+        let savedProvider = onACProvider
+        defer { onACProvider = savedProvider }
+        onACProvider = { true }
+        let m = Model(monitorPower: false)
+        defer { m.stop() }
+        m.startOvernight()
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pmset"); p.arguments = ["-g", "assertions"]
+        p.standardOutput = out
+        var pmsetOK = false
+        do {
+            try p.run()
+            let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            p.waitUntilExit()
+            let lines = text.split(separator: "\n").filter { $0.contains("Awake Overnight") && $0.contains("pid \(getpid())(") }
+            lines.forEach { print($0) }
+            pmsetOK = p.terminationStatus == 0 && !lines.isEmpty
+        } catch { print("pmset failed: \(error)") }
+        check(m.onAC && m.isOn && m.overnight && m.statusText == "Overnight until 07:00"
+              && holdsOvernight() == true && pmsetOK, "(a) AC start holds system-sleep assertion, confirmed by IOKit and pmset")
+        onACProvider = { false }; m.powerChanged()
+        check(!m.onAC && !m.isOn && !m.overnight && m.overnightEnded && m.endsAt == nil
+              && m.statusText == "Overnight ended. Charger unplugged" && holdsOvernight() == false,
+              "(b) unplug handler releases assertion and shows ended status")
+        m.startOvernight()
+        check(!m.isOn && !m.overnight && !m.overnightEnded && holdsOvernight() == false,
+              "(c) battery start refused without an assertion")
+        let iso = ISO8601DateFormatter()
+        for (from, to) in [
+            ("2026-11-28T23:30:00+01:00", "2026-11-29T07:00:00+01:00"),
+            ("2026-11-29T02:00:00+01:00", "2026-11-29T07:00:00+01:00"),
+            ("2026-11-29T07:00:00+01:00", "2026-11-30T07:00:00+01:00"),
+            ("2027-03-27T23:00:00+01:00", "2027-03-28T07:00:00+02:00"),
+            ("2026-10-24T23:00:00+02:00", "2026-10-25T07:00:00+01:00")
+        ] {
+            check(nextOvernightEnd(after: iso.date(from: from)!) == iso.date(from: to)!, "(d) \(from) -> \(to)")
+        }
+        onACProvider = { true }; m.startOvernight()
+        // Run the production expiry path with an elapsed deadline.
+        m.endsAt = Date.distantPast; m.tick()
+        check(!m.isOn && !m.overnight && !m.overnightEnded && holdsOvernight() == false, "deadline releases Overnight")
+        return passed
     }
 }
 
@@ -419,7 +536,7 @@ final class Hover: ObservableObject {
     @Published var hasNotch = false
 }
 
-let openW: CGFloat = 400
+let openW: CGFloat = 480
 let statusHeight: CGFloat = 72
 let rowH: CGFloat = 20
 // Same content geometry for the live panel and --snapshot, including the optional note.
@@ -604,13 +721,21 @@ struct NotchView: View {
             }.frame(maxWidth: .infinity, alignment: .leading).help(m.statusText)
             HStack(spacing: 0) {
                 ForEach([(nil, "∞"), (15, "15m"), (30, "30m"), (60, "1h"), (120, "2h"), (240, "4h")], id: \.1) { mins, label in
-                    let selected = m.isOn && m.minutes == mins
+                    let selected = m.isOn && !m.overnight && m.minutes == mins
                     Button { m.start(minutes: mins) } label: {
                         Text(label).font(.system(size: 11, weight: .medium)).frame(width: 28, height: 24)
                             .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Color.orange : .clear))
                             .foregroundStyle(selected ? .black : .secondary)
                     }.buttonStyle(.plain)
                 }
+                Button(action: m.startOvernight) {
+                    Image(systemName: "moon.fill").font(.system(size: 11, weight: .medium))
+                        .frame(width: 28, height: 24)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(m.isOn && m.overnight ? Color.orange : .clear))
+                        .foregroundStyle(m.isOn && m.overnight ? .black : .secondary)
+                }.buttonStyle(.plain).disabled(!m.onAC).opacity(m.onAC ? 1 : 0.35)
+                    .help(m.onAC ? "Overnight until 07:00" : "Plug in the charger")
+                    .accessibilityLabel("Overnight")
             }.padding(2).background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.07)))
         }.frame(height: 34)
     }
@@ -810,9 +935,21 @@ final class App: NSObject, NSApplicationDelegate {
     }
 }
 
+// Test-only entry point, deliberately outside the CLI modes and microphone paths.
+if ProcessInfo.processInfo.environment["AWAKE_SELFTEST"] == "overnight" {
+    exit(Model.checkOvernight() ? 0 : 1)
+}
+
 // Awake --snapshot <file.png>: renders the open panel with live numbers to a PNG and exits. For checks and judges.
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--snapshot" {
-    let m = Model(), h = Hover(), ops = Ops(), tx = Transcriber(), rec = Recorder()
+    let env = ProcessInfo.processInfo.environment
+    if let fake = env["AWAKE_FAKE_AC"], ["0", "1"].contains(fake) { Model.onACProvider = { fake == "1" } }
+    let m = Model(monitorPower: false), h = Hover(), ops = Ops(), tx = Transcriber(), rec = Recorder()
+    if env["AWAKE_SNAPSHOT_STATE"] == "overnight" { m.startOvernight() }
+    if env["AWAKE_SNAPSHOT_STATE"] == "ended" {
+        Model.onACProvider = { true }; m.startOvernight()
+        Model.onACProvider = { false }; m.powerChanged()
+    }
     let (g, e) = Ops.load()
     if let g { ops.setForSnapshot(g) } else { FileHandle.standardError.write(Data((e ?? "load failed").utf8)); exit(1) }
     h.expanded = true; h.notch = CGSize(width: 200, height: 32); h.hasNotch = true
