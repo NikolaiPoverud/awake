@@ -10,15 +10,91 @@ import ServiceManagement
 import UniformTypeIdentifiers
 import AVFoundation
 
+protocol KeyboardBacklight {
+    func level() -> Float?
+    func set(_ value: Float)
+    func autoOn() -> Bool?
+    func setAuto(_ on: Bool)
+}
+
+// ponytail: private CoreBrightness API, no public keyboard-backlight API on macOS. Ceiling: Apple can rename or remove KeyboardBrightnessClient in any macOS update; then make() returns nil and Overnight simply leaves the keys lit. Also a crash or kill -9 during Overnight leaves the keys at 0 until the user presses the brightness key. Upgrade path: none public; re-probe selectors after each major macOS.
+final class CoreBrightnessBacklight: KeyboardBacklight {
+    private let client: NSObject
+    private let keyboard: UInt64
+    private let framework: UnsafeMutableRawPointer
+    private static let readLevel = NSSelectorFromString("brightnessForKeyboard:")
+    private static let writeLevel = NSSelectorFromString("setBrightness:forKeyboard:")
+    private static let readAuto = NSSelectorFromString("isAutoBrightnessEnabledForKeyboard:")
+    private static let writeAuto = NSSelectorFromString("enableAutoBrightness:forKeyboard:")
+
+    private init(client: NSObject, keyboard: UInt64, framework: UnsafeMutableRawPointer) {
+        self.client = client; self.keyboard = keyboard; self.framework = framework
+    }
+
+    static func make() -> CoreBrightnessBacklight? {
+        guard let framework = dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW) else { return nil }
+        var keepFramework = false
+        defer { if !keepFramework { dlclose(framework) } }
+        guard let type = NSClassFromString("KeyboardBrightnessClient") as? NSObject.Type else { return nil }
+        let client = type.init()
+        let idsSelector = NSSelectorFromString("copyKeyboardBacklightIDs")
+        guard [idsSelector, readLevel, writeLevel, readAuto, writeAuto].allSatisfy({ client.responds(to: $0) }),
+              let ids = client.perform(idsSelector)?.takeRetainedValue() as? [NSNumber],
+              let keyboard = ids.first else { return nil }
+        keepFramework = true // Keep the private framework loaded for the lifetime of its client.
+        return CoreBrightnessBacklight(client: client, keyboard: keyboard.uint64Value, framework: framework)
+    }
+
+    func level() -> Float? {
+        typealias Call = @convention(c) (AnyObject, Selector, UInt64) -> Float
+        return unsafeBitCast(client.method(for: Self.readLevel), to: Call.self)(client, Self.readLevel, keyboard)
+    }
+    func set(_ value: Float) {
+        typealias Call = @convention(c) (AnyObject, Selector, Float, UInt64) -> Bool
+        _ = unsafeBitCast(client.method(for: Self.writeLevel), to: Call.self)(client, Self.writeLevel, value, keyboard)
+    }
+    func autoOn() -> Bool? {
+        typealias Call = @convention(c) (AnyObject, Selector, UInt64) -> Bool
+        return unsafeBitCast(client.method(for: Self.readAuto), to: Call.self)(client, Self.readAuto, keyboard)
+    }
+    func setAuto(_ on: Bool) {
+        typealias Call = @convention(c) (AnyObject, Selector, Bool, UInt64) -> Bool
+        _ = unsafeBitCast(client.method(for: Self.writeAuto), to: Call.self)(client, Self.writeAuto, on, keyboard)
+    }
+}
+
 // MARK: - Sleep state
 
 final class Model: ObservableObject {
+    static var backlight: KeyboardBacklight? = CoreBrightnessBacklight.make()
     static var onACProvider: () -> Bool = {
         guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else { return false }
         return IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String? == kIOPMACPowerKey
     }
     @Published private(set) var onAC = false
-    @Published private(set) var overnight = false
+    @Published private(set) var overnight = false {
+        didSet {
+            guard overnight != oldValue else { return }
+            if overnight {
+                guard let client = Self.backlight, let level = client.level(), let auto = client.autoOn() else { return }
+                savedBacklight = (client, level, auto)
+                client.setAuto(false)
+                client.set(0)
+            } else {
+                restoreBacklight()
+            }
+        }
+    }
+    private var savedBacklight: (client: KeyboardBacklight, level: Float, auto: Bool)?
+
+    private func restoreBacklight() {
+        guard let saved = savedBacklight else { return }
+        savedBacklight = nil
+        saved.client.set(saved.level)
+        saved.client.setAuto(saved.auto)
+    }
+
+    func prepareForTermination() { stop() }
     @Published private(set) var overnightEnded = false
     @Published private(set) var chargerHint = false
     @Published private(set) var isOn = false
@@ -56,6 +132,7 @@ final class Model: ObservableObject {
     }
 
     deinit {
+        restoreBacklight()
         timer?.invalidate()
         if let powerSource { CFRunLoopSourceInvalidate(powerSource) }
         if assertion != 0 { IOPMAssertionRelease(assertion) }
@@ -217,6 +294,19 @@ final class Model: ObservableObject {
 // Selftest queries the OS assertion table, not just the model's flags.
 extension Model {
     static func checkOvernight() -> Bool {
+        final class FakeBacklight: KeyboardBacklight {
+            var brightness: Float = 0.6
+            var automatic = true
+            var writes: [String] = []
+            func level() -> Float? { brightness }
+            func set(_ value: Float) { brightness = value; writes.append("level") }
+            func autoOn() -> Bool? { automatic }
+            func setAuto(_ on: Bool) { automatic = on; writes.append("auto") }
+        }
+        // Inject before constructing any Model; selftests never control the hardware.
+        let fake = FakeBacklight()
+        backlight = fake
+        defer { backlight = nil }
         var passed = true
         func check(_ ok: Bool, _ label: String) { print("\(ok ? "OK" : "FAIL") \(label)"); passed = passed && ok }
         func holdsOvernight() -> Bool? {
@@ -270,6 +360,32 @@ extension Model {
         // Run the production expiry path with an elapsed deadline.
         m.endsAt = Date.distantPast; m.tick()
         check(!m.isOn && !m.overnight && !m.overnightEnded && holdsOvernight() == false, "deadline releases Overnight")
+        m.stop()
+        for end in ["07:00", "unplug", "stop", "another choice", "terminate"] {
+            fake.writes = []
+            onACProvider = { true }
+            m.startOvernight()
+            let dimmed = fake.brightness == 0 && !fake.automatic
+                && fake.writes == ["auto", "level"]
+            switch end {
+            case "07:00": m.endsAt = Date.distantPast; m.tick()
+            case "unplug": onACProvider = { false }; m.powerChanged()
+            case "stop": m.stop()
+            case "another choice": m.start(minutes: 30)
+            default: m.prepareForTermination() // Shared by normal quit and SIGTERM.
+            }
+            let restored = fake.brightness == 0.6 && fake.automatic
+                && fake.writes == ["auto", "level", "level", "auto"]
+            m.stop() // Must not restore twice.
+            check(dimmed && restored && fake.writes.count == 4, "backlight dims and restores once: \(end)")
+        }
+        fake.writes = []
+        onACProvider = { false }; m.startOvernight(); m.stop()
+        check(fake.writes.isEmpty, "battery refusal and stop without a save leave backlight untouched")
+        backlight = nil
+        onACProvider = { true }; m.startOvernight()
+        check(m.overnight && m.isOn, "nil backlight still permits Overnight")
+        m.stop()
         return passed
     }
 }
@@ -786,6 +902,7 @@ final class App: NSObject, NSApplicationDelegate {
     let ops = Ops()
     let tx = Transcriber()
     let rec = Recorder()
+    private var terminationSignal: DispatchSourceSignal?
     var opsTimer: Timer?
     var panel: Panel!
     var screen: NSScreen?
@@ -830,7 +947,17 @@ final class App: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationWillTerminate(_: Notification) { model.prepareForTermination() }
+
     func applicationDidFinishLaunching(_: Notification) {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in
+            self?.model.prepareForTermination()
+            exit(0)
+        }
+        terminationSignal = source
+        source.resume()
         panel = Panel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .popUpMenu
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
@@ -949,6 +1076,7 @@ if ProcessInfo.processInfo.environment["AWAKE_SELFTEST"] == "overnight" {
 
 // Awake --snapshot <file.png>: renders the open panel with live numbers to a PNG and exits. For checks and judges.
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--snapshot" {
+    Model.backlight = nil // Snapshots must never change the real keyboard backlight.
     let env = ProcessInfo.processInfo.environment
     if let fake = env["AWAKE_FAKE_AC"], ["0", "1"].contains(fake) { Model.onACProvider = { fake == "1" } }
     let m = Model(monitorPower: false), h = Hover(), ops = Ops(), tx = Transcriber(), rec = Recorder()
