@@ -6,12 +6,17 @@ Awake lives behind the notch. Move the pointer to the notch and a small panel dr
 
 ## What it does
 
+- **Record first.** A large Record/Stop button records meetings locally, with a timer and mic level meter. Stop saves and transcribes with speakers; sleep, lock, quit or the 3 h cap also stop recording.
+- **Status at a glance.** Factory, open board decisions and AIDE health appear in a compact three-cell block.
+- **Transcribe files.** Pick or drop audio/video, choose speakers and language, then copy the transcript or reveal it in Finder.
+- **Decision cards.** Cards live in `card-approve --list` and the Morning 1-1. The `awake://card` confirmation dialog and `--card` command remain available.
+
 - **With Claude.** While any Claude Code session works, the Mac does not sleep. The display still turns off and the screen still locks. When every session is idle or waits for your reply, Awake lets go.
-- **Manual mode.** Click the cup to keep the Mac awake until you turn it off, or pick 15 min, 30 min, 1 h, 2 h or 4 h.
+- **Manual mode.** Click the cup to keep the Mac awake until you turn it off, or pick 15 min, 30 min, 1 h, 2 h or 4 h. Overnight requires the charger, runs until 07:00 Oslo time, and ends when unplugged.
 - **Battery guard.** On battery at 20% or less, Awake turns itself off.
 - **Display on.** Choose if manual mode keeps the screen on too.
 
-One Swift file. No dependencies. About 300 lines.
+One Swift file plus a Python status reader. No third-party dependencies.
 
 ## Install
 
@@ -53,6 +58,8 @@ pmset -g assertions | grep Claude
 Quit from the panel, delete `~/Applications/Awake.app`, and remove the six `awake-state.sh` entries from `~/.claude/settings.json`.
 
 ## Check
+
+`./check-record.sh` checks the single Record-button mic entry point. `./check-status.sh` checks status and cards using isolated fixtures and cache. `swiftc -typecheck main.swift` checks Swift without launching Awake.
 
 `./check.sh` runs the hook installer twice and the hook script against a throwaway home folder. It never touches your real settings.
 

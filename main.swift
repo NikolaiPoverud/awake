@@ -7,16 +7,102 @@ import SwiftUI
 import IOKit.pwr_mgt
 import IOKit.ps
 import ServiceManagement
+import UniformTypeIdentifiers
+import AVFoundation
+
+protocol KeyboardBacklight {
+    func level() -> Float?
+    func set(_ value: Float)
+    func autoOn() -> Bool?
+    func setAuto(_ on: Bool)
+}
+
+// ponytail: private CoreBrightness API, no public keyboard-backlight API on macOS. Ceiling: Apple can rename or remove KeyboardBrightnessClient in any macOS update; then make() returns nil and Overnight simply leaves the keys lit. Also a crash or kill -9 during Overnight leaves the keys at 0 until the user presses the brightness key. Upgrade path: none public; re-probe selectors after each major macOS.
+final class CoreBrightnessBacklight: KeyboardBacklight {
+    private let client: NSObject
+    private let keyboard: UInt64
+    private let framework: UnsafeMutableRawPointer
+    private static let readLevel = NSSelectorFromString("brightnessForKeyboard:")
+    private static let writeLevel = NSSelectorFromString("setBrightness:forKeyboard:")
+    private static let readAuto = NSSelectorFromString("isAutoBrightnessEnabledForKeyboard:")
+    private static let writeAuto = NSSelectorFromString("enableAutoBrightness:forKeyboard:")
+
+    private init(client: NSObject, keyboard: UInt64, framework: UnsafeMutableRawPointer) {
+        self.client = client; self.keyboard = keyboard; self.framework = framework
+    }
+
+    static func make() -> CoreBrightnessBacklight? {
+        guard let framework = dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW) else { return nil }
+        var keepFramework = false
+        defer { if !keepFramework { dlclose(framework) } }
+        guard let type = NSClassFromString("KeyboardBrightnessClient") as? NSObject.Type else { return nil }
+        let client = type.init()
+        let idsSelector = NSSelectorFromString("copyKeyboardBacklightIDs")
+        guard [idsSelector, readLevel, writeLevel, readAuto, writeAuto].allSatisfy({ client.responds(to: $0) }),
+              let ids = client.perform(idsSelector)?.takeRetainedValue() as? [NSNumber],
+              let keyboard = ids.first else { return nil }
+        keepFramework = true // Keep the private framework loaded for the lifetime of its client.
+        return CoreBrightnessBacklight(client: client, keyboard: keyboard.uint64Value, framework: framework)
+    }
+
+    func level() -> Float? {
+        typealias Call = @convention(c) (AnyObject, Selector, UInt64) -> Float
+        return unsafeBitCast(client.method(for: Self.readLevel), to: Call.self)(client, Self.readLevel, keyboard)
+    }
+    func set(_ value: Float) {
+        typealias Call = @convention(c) (AnyObject, Selector, Float, UInt64) -> Bool
+        _ = unsafeBitCast(client.method(for: Self.writeLevel), to: Call.self)(client, Self.writeLevel, value, keyboard)
+    }
+    func autoOn() -> Bool? {
+        typealias Call = @convention(c) (AnyObject, Selector, UInt64) -> Bool
+        return unsafeBitCast(client.method(for: Self.readAuto), to: Call.self)(client, Self.readAuto, keyboard)
+    }
+    func setAuto(_ on: Bool) {
+        typealias Call = @convention(c) (AnyObject, Selector, Bool, UInt64) -> Bool
+        _ = unsafeBitCast(client.method(for: Self.writeAuto), to: Call.self)(client, Self.writeAuto, on, keyboard)
+    }
+}
 
 // MARK: - Sleep state
 
 final class Model: ObservableObject {
+    static var backlight: KeyboardBacklight? = CoreBrightnessBacklight.make()
+    static var onACProvider: () -> Bool = {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else { return false }
+        return IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String? == kIOPMACPowerKey
+    }
+    @Published private(set) var onAC = false
+    @Published private(set) var overnight = false {
+        didSet {
+            guard overnight != oldValue else { return }
+            if overnight {
+                guard let client = Self.backlight, let level = client.level(), let auto = client.autoOn() else { return }
+                savedBacklight = (client, level, auto)
+                client.setAuto(false)
+                client.set(0)
+            } else {
+                restoreBacklight()
+            }
+        }
+    }
+    private var savedBacklight: (client: KeyboardBacklight, level: Float, auto: Bool)?
+
+    private func restoreBacklight() {
+        guard let saved = savedBacklight else { return }
+        savedBacklight = nil
+        saved.client.set(saved.level)
+        saved.client.setAuto(saved.auto)
+    }
+
+    func prepareForTermination() { stop() }
+    @Published private(set) var overnightEnded = false
+    @Published private(set) var chargerHint = false
     @Published private(set) var isOn = false
     @Published private(set) var minutes: Int?          // nil = indefinitely
     @Published private(set) var endsAt: Date?
     @Published private(set) var battery: Int?          // percent, only while on battery
     @Published var keepDisplay = UserDefaults.standard.object(forKey: "keepDisplay") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(keepDisplay, forKey: "keepDisplay"); if isOn { release(); acquire() } }
+        didSet { UserDefaults.standard.set(keepDisplay, forKey: "keepDisplay"); if isOn && !overnight { release(); acquire() } }
     }
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
     @Published var withClaude = UserDefaults.standard.object(forKey: "withClaude") as? Bool ?? true {
@@ -28,19 +114,69 @@ final class Model: ObservableObject {
     private var assertion: IOPMAssertionID = 0
     private var timer: Timer?
 
-    init() {
+    private var powerSource: CFRunLoopSource?
+
+    init(monitorPower: Bool = true) {
+        onAC = Self.onACProvider()
         battery = Self.batteryPercentOnBattery()
+        guard monitorPower else { return }
+        powerSource = IOPSNotificationCreateRunLoopSource({ context in
+            guard let context else { return }
+            let model = Unmanaged<Model>.fromOpaque(context).takeUnretainedValue()
+            model.powerChanged() // Source is registered on the main run loop.
+        }, Unmanaged.passUnretained(self).toOpaque())?.takeRetainedValue()
+        if let powerSource { CFRunLoopAddSource(CFRunLoopGetMain(), powerSource, .commonModes) }
         // Always tick, so the battery reading stays fresh even while off.
         timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in self?.tick() }
         tick()
     }
 
+    deinit {
+        restoreBacklight()
+        timer?.invalidate()
+        if let powerSource { CFRunLoopSourceInvalidate(powerSource) }
+        if assertion != 0 { IOPMAssertionRelease(assertion) }
+        if claudeAssertion != 0 { IOPMAssertionRelease(claudeAssertion) }
+    }
+
+    static func nextOvernightEnd(after date: Date) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Oslo")!
+        return calendar.nextDate(after: date, matching: DateComponents(hour: 7, minute: 0, second: 0),
+                                 matchingPolicy: .nextTime)!
+    }
+
+    func startOvernight() {
+        powerChanged()
+        overnightEnded = false
+        guard onAC else { chargerHint = true; return }
+        stop()
+        if IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                                       IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                       "Awake Overnight" as CFString, &assertion) != kIOReturnSuccess {
+            assertion = 0; NSSound.beep(); return
+        }
+        endsAt = Self.nextOvernightEnd(after: Date())
+        chargerHint = false
+        isOn = true
+        overnight = true
+    }
+
+    func powerChanged() {
+        onAC = Self.onACProvider()
+        if onAC { chargerHint = false }
+        if overnight && !onAC { stop(); overnightEnded = true }
+    }
+
     var batteryLow: Bool { (battery ?? 100) <= 20 }
 
     func start(minutes: Int?) {
+        chargerHint = false
+        overnightEnded = false
         battery = Self.batteryPercentOnBattery()
         if batteryLow { NSSound.beep(); return }
         release()
+        overnight = false
         acquire()
         guard assertion != 0 else { return }
         self.minutes = minutes
@@ -49,6 +185,9 @@ final class Model: ObservableObject {
     }
 
     func stop() {
+        chargerHint = false
+        overnightEnded = false
+        overnight = false
         release()
         isOn = false
         minutes = nil
@@ -64,6 +203,7 @@ final class Model: ObservableObject {
     }
 
     private func tick() {
+        powerChanged()
         battery = Self.batteryPercentOnBattery()
         updateClaude()
         guard isOn else { return }
@@ -138,6 +278,9 @@ final class Model: ObservableObject {
     }
 
     var statusText: String {
+        if overnight { return "Overnight until 07:00" }
+        if overnightEnded && !isOn { return "Overnight ended. Charger unplugged" }
+        if chargerHint && !isOn { return "Plug in the charger" }
         if !isOn {
             if batteryLow { return "Off. Battery at 20% or less" }
             return claudeHolds ? "Claude is working. Screen can lock" : "Mac sleeps normally"
@@ -148,24 +291,394 @@ final class Model: ObservableObject {
     }
 }
 
+// Selftest queries the OS assertion table, not just the model's flags.
+extension Model {
+    static func checkOvernight() -> Bool {
+        final class FakeBacklight: KeyboardBacklight {
+            var brightness: Float = 0.6
+            var automatic = true
+            var writes: [String] = []
+            func level() -> Float? { brightness }
+            func set(_ value: Float) { brightness = value; writes.append("level") }
+            func autoOn() -> Bool? { automatic }
+            func setAuto(_ on: Bool) { automatic = on; writes.append("auto") }
+        }
+        // Inject before constructing any Model; selftests never control the hardware.
+        let fake = FakeBacklight()
+        backlight = fake
+        defer { backlight = nil }
+        var passed = true
+        func check(_ ok: Bool, _ label: String) { print("\(ok ? "OK" : "FAIL") \(label)"); passed = passed && ok }
+        func holdsOvernight() -> Bool? {
+            var table: Unmanaged<CFDictionary>?
+            guard IOPMCopyAssertionsByProcess(&table) == kIOReturnSuccess,
+                  let entries = table?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else { return nil }
+            return (entries[NSNumber(value: getpid())] ?? []).contains {
+                $0[kIOPMAssertionNameKey] as? String == "Awake Overnight"
+                    && $0[kIOPMAssertionTypeKey] as? String == kIOPMAssertionTypePreventUserIdleSystemSleep
+            }
+        }
+        let savedProvider = onACProvider
+        defer { onACProvider = savedProvider }
+        onACProvider = { true }
+        let m = Model(monitorPower: false)
+        defer { m.stop() }
+        m.startOvernight()
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pmset"); p.arguments = ["-g", "assertions"]
+        p.standardOutput = out
+        var pmsetOK = false
+        do {
+            try p.run()
+            let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            p.waitUntilExit()
+            let lines = text.split(separator: "\n").filter { $0.contains("Awake Overnight") && $0.contains("pid \(getpid())(") }
+            lines.forEach { print($0) }
+            pmsetOK = p.terminationStatus == 0 && !lines.isEmpty
+        } catch { print("pmset failed: \(error)") }
+        check(m.onAC && m.isOn && m.overnight && m.statusText == "Overnight until 07:00"
+              && holdsOvernight() == true && pmsetOK, "(a) AC start holds system-sleep assertion, confirmed by IOKit and pmset")
+        onACProvider = { false }; m.powerChanged()
+        check(!m.onAC && !m.isOn && !m.overnight && m.overnightEnded && m.endsAt == nil
+              && m.statusText == "Overnight ended. Charger unplugged" && holdsOvernight() == false,
+              "(b) unplug handler releases assertion and shows ended status")
+        m.startOvernight()
+        check(!m.isOn && !m.overnight && !m.overnightEnded && holdsOvernight() == false
+              && m.chargerHint && m.statusText == "Plug in the charger",
+              "(c) battery start refused without an assertion")
+        let iso = ISO8601DateFormatter()
+        for (from, to) in [
+            ("2026-11-28T23:30:00+01:00", "2026-11-29T07:00:00+01:00"),
+            ("2026-11-29T02:00:00+01:00", "2026-11-29T07:00:00+01:00"),
+            ("2026-11-29T07:00:00+01:00", "2026-11-30T07:00:00+01:00"),
+            ("2027-03-27T23:00:00+01:00", "2027-03-28T07:00:00+02:00"),
+            ("2026-10-24T23:00:00+02:00", "2026-10-25T07:00:00+01:00")
+        ] {
+            check(nextOvernightEnd(after: iso.date(from: from)!) == iso.date(from: to)!, "(d) \(from) -> \(to)")
+        }
+        onACProvider = { true }; m.startOvernight()
+        // Run the production expiry path with an elapsed deadline.
+        m.endsAt = Date.distantPast; m.tick()
+        check(!m.isOn && !m.overnight && !m.overnightEnded && holdsOvernight() == false, "deadline releases Overnight")
+        m.stop()
+        for end in ["07:00", "unplug", "stop", "another choice", "terminate"] {
+            fake.writes = []
+            onACProvider = { true }
+            m.startOvernight()
+            let dimmed = fake.brightness == 0 && !fake.automatic
+                && fake.writes == ["auto", "level"]
+            switch end {
+            case "07:00": m.endsAt = Date.distantPast; m.tick()
+            case "unplug": onACProvider = { false }; m.powerChanged()
+            case "stop": m.stop()
+            case "another choice": m.start(minutes: 30)
+            default: m.prepareForTermination() // Shared by normal quit and SIGTERM.
+            }
+            let restored = fake.brightness == 0.6 && fake.automatic
+                && fake.writes == ["auto", "level", "level", "auto"]
+            m.stop() // Must not restore twice.
+            check(dimmed && restored && fake.writes.count == 4, "backlight dims and restores once: \(end)")
+        }
+        fake.writes = []
+        onACProvider = { false }; m.startOvernight(); m.stop()
+        check(fake.writes.isEmpty, "battery refusal and stop without a save leave backlight untouched")
+        backlight = nil
+        onACProvider = { true }; m.startOvernight()
+        check(m.overnight && m.isOn, "nil backlight still permits Overnight")
+        m.stop()
+        return passed
+    }
+}
+
+// MARK: - Record-first status (board decisions, factory file and cached AIDE health)
+
+struct Glance: Decodable {
+    struct Factory: Decodable { let state: String; let label: String; let story: String?; let updated: String?; let file: String }
+    struct Decisions: Decodable { let count: Int; let oldest_h: Double? }
+    struct Aide: Decodable { let state: String; let label: String; let detail: String; let source: String }
+    struct Status: Decodable { let factory: Factory; let decisions: Decisions; let aide: Aide }
+    struct Card: Decodable { let id: String; let type: String; let state: String; let summary: String; let does: String
+                             let age_h: Double?; let error: String?; let open: String?
+                             let source: String?; let source_open: [String]? }
+    let board: String; let status: Status
+    let cards: [Card]; let max_cards: Int?; let card_approve: String
+}
+
+// The script ships inside the app (build.sh copies it to Resources).
+let glanceScript = Bundle.main.path(forResource: "ops-glance", ofType: "py")
+    ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("src/Awake/ops-glance.py").path
+
+final class Ops: ObservableObject {
+    @Published private(set) var g: Glance?
+    @Published private(set) var error: String?
+    var onChange: (() -> Void)?
+
+    static func load() -> (Glance?, String?) {
+        let p = Process(), out = Pipe(), err = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        p.arguments = [glanceScript]
+        p.standardOutput = out; p.standardError = err
+        do { try p.run() } catch { return (nil, "ops-glance did not start") }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        if p.terminationStatus != 0 {
+            let e = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return (nil, "ops-glance failed: " + (e.split(separator: "\n").last.map(String.init) ?? "exit \(p.terminationStatus)"))
+        }
+        do { return (try JSONDecoder().decode(Glance.self, from: data), nil) }
+        catch { return (nil, "ops-glance: bad JSON") }
+    }
+
+    // A failed read shows the error in red, never old numbers as fresh.
+    func refresh() {
+        DispatchQueue.global(qos: .utility).async {
+            let (g, e) = Ops.load()
+            DispatchQueue.main.async { self.g = g; self.error = e; self.onChange?() }
+        }
+    }
+
+    func setForSnapshot(_ g: Glance) { self.g = g }
+
+    // Cards remain available to the URL confirmation dialog and --card.
+    @Published var cardBusy: Set<String> = []
+    @Published var cardMsg: [String: String] = [:]
+    @Published var killWhy = ""
+    static func killReason(_ why: String) -> String {
+        let t = why.trimmingCharacters(in: .whitespacesAndNewlines); return t.isEmpty ? "no reason given" : t }
+    func kill(_ id: String) { let why = Ops.killReason(killWhy); killWhy = ""; card(id, ["--kill", why]) }
+    func card(_ id: String, _ args: [String]) {
+        guard let path = g?.card_approve, !cardBusy.contains(id) else { NSSound.beep(); return }
+        cardBusy.insert(id); cardMsg[id] = args.isEmpty ? "approving..." : args[0] == "--kill" ? "killing..." : "opening..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Process(), out = Pipe()
+            p.executableURL = URL(fileURLWithPath: path); p.arguments = [id] + args
+            p.environment = ProcessInfo.processInfo.environment.merging(["CARD_BY": "nikolai (Awake click)"]) { $1 }
+            p.standardOutput = out; p.standardError = out
+            var msg = "did not start"
+            if (try? p.run()) != nil {
+                let d = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+                msg = String(data: d, encoding: .utf8)?.split(separator: "\n").last.map(String.init) ?? "exit \(p.terminationStatus)"
+            }
+            DispatchQueue.main.async { self.cardBusy.remove(id); self.cardMsg[id] = msg; self.refresh() }
+        }
+    }
+
+    enum Alert { case none, orange, red }
+    var alert: Alert {
+        if error != nil { return .red }
+        guard let g else { return .none }
+        if g.status.factory.state == "stopped" { return .red }
+        if g.status.decisions.count > 0 || g.status.aide.state == "problem" { return .orange }
+        return .none
+    }
+}
+
+// Opens a file as text. A script is never run by a click.
+func openText(_ path: String?) {
+    guard let path, FileManager.default.fileExists(atPath: path) else { NSSound.beep(); return }
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    p.arguments = ["-t", path]
+    try? p.run()
+}
+
+// MARK: - Transcribe (26 Nov 2026): runs ~/.claude/bin/transcribe on a file he drops or picks.
+// Transcription accepts files only; microphone capture belongs exclusively to the Record button below.
+
+final class Transcriber: ObservableObject {
+    static let cli = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/bin/transcribe").path
+    @Published private(set) var running = false
+    @Published private(set) var pct = 0
+    @Published private(set) var phase = ""
+    @Published private(set) var file: String?
+    @Published private(set) var outputs: [String] = []   // .txt .srt .json
+    @Published private(set) var error: String?
+    @Published var speakers = UserDefaults.standard.bool(forKey: "txSpeakers") { didSet { UserDefaults.standard.set(speakers, forKey: "txSpeakers") } }
+    @Published var lang = UserDefaults.standard.string(forKey: "txLang") ?? "auto" { didSet { UserDefaults.standard.set(lang, forKey: "txLang") } }
+    @Published var dropping = false
+    var onChange: (() -> Void)?
+
+    func run(_ path: String, speakersOverride: Bool? = nil, langOverride: String? = nil) {
+        guard !running, FileManager.default.fileExists(atPath: path) else { NSSound.beep(); return }
+        running = true; pct = 0; phase = "starting"; file = path; outputs = []; error = nil; onChange?()
+        let p = Process(), out = Pipe(), err = Pipe()
+        p.executableURL = URL(fileURLWithPath: Transcriber.cli)
+        p.arguments = [path, "--lang", langOverride ?? lang] + ((speakersOverride ?? speakers) ? ["--speakers"] : [])
+        // A GUI app gets a bare PATH; whisper-cli and ffmpeg live in Homebrew.
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
+        p.environment = env
+        p.standardOutput = out; p.standardError = err
+        var tail = ""
+        err.fileHandleForReading.readabilityHandler = { [weak self] h in
+            guard let s = String(data: h.availableData, encoding: .utf8), !s.isEmpty else { return }
+            for line in s.split(separator: "\n") {
+                let parts = line.split(separator: " ", maxSplits: 2)
+                if parts.count >= 2, parts[0] == "PROGRESS", let n = Int(parts[1]) {
+                    let ph = parts.count > 2 ? String(parts[2]) : ""
+                    DispatchQueue.main.async { self?.pct = n; self?.phase = ph }
+                } else { tail = String(line) }
+            }
+        }
+        p.terminationHandler = { [weak self] p in
+            err.fileHandleForReading.readabilityHandler = nil
+            let o = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.running = false
+                if p.terminationStatus == 0 { self.outputs = o.split(separator: "\n").map(String.init) }
+                else { self.error = tail.isEmpty ? "transcribe exit \(p.terminationStatus)" : tail }
+                self.onChange?()
+            }
+        }
+        do { try p.run() } catch { running = false; self.error = "transcribe did not start: \(Transcriber.cli)"; onChange?() }
+    }
+
+    func pick() {
+        let o = NSOpenPanel()
+        o.allowedContentTypes = [.audiovisualContent]
+        o.message = "Pick an audio or video file. It is transcribed on this Mac."
+        NSApp.activate(ignoringOtherApps: true)
+        if o.runModal() == .OK, let u = o.url { run(u.path) }
+    }
+
+    func reveal() { if let t = outputs.first { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: t)]) } }
+    func copyText() {
+        guard let t = outputs.first, let s = try? String(contentsOfFile: t, encoding: .utf8) else { NSSound.beep(); return }
+        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(s, forType: .string)
+        phase = "copied to clipboard"
+    }
+
+    // Drop of a Finder file on the open panel.
+    func drop(_ providers: [NSItemProvider]) -> Bool {
+        guard let pr = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else { return false }
+        _ = pr.loadObject(ofClass: URL.self) { u, _ in
+            if let u, u.isFileURL { DispatchQueue.main.async { self.run(u.path) } }
+        }
+        return true
+    }
+
+    var statusLine: String? {
+        let name = file.map { ($0 as NSString).lastPathComponent } ?? ""
+        if running { return "\(pct)% \(phase) · \(name)" }
+        if let error { return "Failed: " + error }
+        if !outputs.isEmpty { return phase.hasPrefix("done") || phase == "copied to clipboard" ? "\(name): \(phase)" : "\(name): done" }
+        return nil
+    }
+}
+
+// MARK: - Record (26 Nov 2026, "no its for transcribing meetings in person")
+// Rule: Awake records from the microphone ONLY when Nikolai presses Record in the panel. No CLI flag, no URL, no timer,
+// no agent and no AppleScript can start it. check-record.sh fails if startFromRecordButton() gets a second caller.
+// Stops on Stop, on sleep, on screen lock, on quit, and after 3 h. The file stays in ~/Documents/Meetings.
+
+final class Recorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
+    static let cap: TimeInterval = 3 * 3600
+    static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Meetings")
+    @Published private(set) var on = false
+    @Published private(set) var elapsed: TimeInterval = 0
+    @Published private(set) var levels = Array(repeating: Float(-50), count: 20)
+    @Published private(set) var note: String?
+    private var rec: AVAudioRecorder?
+    private var tick: Timer?
+    private var hold: IOPMAssertionID = 0
+    var onChange: (() -> Void)?
+    var onFinished: ((URL) -> Void)?   // runs transcribe on the file
+
+    override init() {
+        super.init()
+        let ws = NSWorkspace.shared.notificationCenter
+        for n in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in self?.stop("sleep") }
+        }
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in self?.stop("lock") }
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in self?.stop("quit") }
+    }
+
+    // The only way to start. Called from the Record button and nowhere else (check-record.sh).
+    func startFromRecordButton() {
+        guard !on else { return }
+        AVCaptureDevice.requestAccess(for: .audio) { ok in   // macOS asks once, on the first press
+            DispatchQueue.main.async {
+                guard ok else { self.note = "Microphone access denied. System Settings > Privacy > Microphone > Awake"; self.onChange?(); return }
+                self.begin()
+            }
+        }
+    }
+
+    private func begin() {
+        try? FileManager.default.createDirectory(at: Recorder.dir, withIntermediateDirectories: true)
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd-HHmmss"
+        let url = Recorder.dir.appendingPathComponent(f.string(from: Date()) + ".m4a")
+        let settings: [String: Any] = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 32000]
+        guard let r = try? AVAudioRecorder(url: url, settings: settings) else { note = "Could not open the recorder"; onChange?(); return }
+        r.delegate = self
+        r.isMeteringEnabled = true
+        guard r.record(forDuration: Recorder.cap) else { note = "Recording did not start"; onChange?(); return }
+        rec = r; on = true; elapsed = 0; note = nil
+        levels = Array(repeating: -50, count: 20)
+        // An idle display sleep or auto-lock would stop a long meeting, so the screen stays on while recording.
+        // A lock or sleep he triggers himself still stops it.
+        if IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                       "Awake: recording a meeting" as CFString, &hold) != kIOReturnSuccess { hold = 0 }
+        tick = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self, let r = self.rec else { return }
+            r.updateMeters()
+            self.levels.removeFirst(); self.levels.append(r.averagePower(forChannel: 0))
+            self.elapsed = r.currentTime; self.onChange?()
+        }
+        onChange?()
+    }
+
+    func stop(_ why: String = "stop") {
+        guard on, let r = rec else { return }
+        note = why == "stop" ? nil : "Stopped: \(why)"
+        r.stop()   // the delegate finishes the file and hands it on
+    }
+
+    func audioRecorderDidFinishRecording(_ r: AVAudioRecorder, successfully ok: Bool) {
+        DispatchQueue.main.async {
+            if self.note == nil && self.elapsed >= Recorder.cap - 5 { self.note = "Stopped: 3 h cap" }
+            if self.hold != 0 { IOPMAssertionRelease(self.hold); self.hold = 0 }
+            self.tick?.invalidate(); self.tick = nil; self.rec = nil; self.on = false
+            self.onChange?()
+            if ok { self.onFinished?(r.url) } else { self.note = "Recording failed" }
+        }
+    }
+
+    var heroClock: String { let s = Int(elapsed); return String(format: "%02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) }
+    var clock: String { let s = Int(elapsed); return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60) }
+}
+
 // MARK: - Notch panel
 
 final class Hover: ObservableObject {
+    @Published var openH: CGFloat = 176
     @Published var expanded = false
     @Published var notch = CGSize(width: 200, height: 32)
     @Published var hasNotch = false
 }
 
-let panelSize = CGSize(width: 380, height: 190)
-let openSize = CGSize(width: 360, height: 176)
+let openW: CGFloat = 480
+let statusHeight: CGFloat = 72
+let rowH: CGFloat = 20
+// Same content geometry for the live panel and --snapshot, including the optional note.
+func panelHeight(_ notch: CGFloat, _ tx: Transcriber, _ rec: Recorder) -> CGFloat {
+    max(notch, 12) + 8 + statusHeight + 130 + 26
+        + (tx.statusLine == nil && rec.note == nil ? 0 : rowH) + 29 + 34 + 12 + 22 + 20
+}
 
 struct NotchView: View {
     @ObservedObject var m: Model
     @ObservedObject var h: Hover
+    @ObservedObject var ops: Ops
+    @ObservedObject var tx: Transcriber
+    @ObservedObject var rec: Recorder
+    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
     var body: some View {
-        let w = h.expanded ? openSize.width : h.notch.width
-        let ht = h.expanded ? openSize.height : h.notch.height
+        let w = h.expanded ? openW : h.notch.width
+        let ht = h.expanded ? h.openH : h.notch.height
         let shape = UnevenRoundedRectangle(bottomLeadingRadius: h.expanded ? 26 : 10,
                                            bottomTrailingRadius: h.expanded ? 26 : 10, style: .continuous)
         // The content is clipped to the black shape, so it can never show without its background.
@@ -173,7 +686,7 @@ struct NotchView: View {
             Color.black
             if h.expanded {
                 content
-                    .frame(width: openSize.width - 40)
+                    .frame(width: openW - 40)
                     .padding(.top, max(h.notch.height, 12) + 8)
                     .transition(.asymmetric(
                         insertion: .opacity.animation(.easeOut(duration: 0.2).delay(0.08)),
@@ -182,58 +695,192 @@ struct NotchView: View {
         }
         .frame(width: w, height: ht, alignment: .top)
         .clipShape(shape)
+        .overlay(alignment: .top) {
+            // A thin line under the collapsed notch. Static, so reduce motion needs nothing.
+            if !h.expanded, h.hasNotch, ops.alert != .none {
+                Capsule().fill(ops.alert == .red ? Color.red : Color.orange).opacity(0.85)
+                    .frame(width: h.notch.width * 0.7, height: 2).offset(y: h.notch.height + 1)
+            }
+        }
         .shadow(color: .black.opacity(h.expanded ? 0.35 : 0), radius: 16, y: 6)
         .opacity(h.expanded || h.hasNotch ? 1 : 0)
+        .overlay(alignment: .top) {
+            // Always visible while recording, also on a Mac without a notch: red dot + timer under the notch.
+            if !h.expanded && rec.on {
+                HStack(spacing: 5) {
+                    Circle().fill(Color.red).frame(width: 8, height: 8)
+                    Text(rec.clock).font(.system(size: 11, weight: .semibold).monospacedDigit()).foregroundStyle(.white)
+                }.padding(.horizontal, 8).frame(height: 18).background(Capsule().fill(Color.black))
+                    .offset(y: h.notch.height + 4)
+            }
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .frame(width: panelSize.width, height: panelSize.height, alignment: .top)
-        .animation(.spring(response: 0.38, dampingFraction: 0.82), value: h.expanded)
-        .animation(.easeInOut(duration: 0.2), value: m.isOn)
+        .frame(width: openW + 20, height: h.openH + 20, alignment: .top)
+        .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.82), value: h.expanded)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: m.isOn)
+        .onDrop(of: [.fileURL], isTargeted: $tx.dropping) { tx.drop($0) }
         .preferredColorScheme(.dark)
     }
 
-    var content: some View {
-        VStack(spacing: 14) {
-            HStack(spacing: 14) {
-                Button(action: m.toggle) {
-                    Image(systemName: m.isOn ? "cup.and.saucer.fill" : "cup.and.saucer")
-                        .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(m.isOn ? .black : .white)
-                        .frame(width: 48, height: 48)
-                        .background(Circle().fill(m.isOn ? Color.orange : Color.white.opacity(0.12)))
-                }
-                .buttonStyle(.plain)
-                .help(m.isOn ? "Turn off" : "Keep awake")
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(m.isOn ? "Awake" : m.claudeHolds ? "Awake with Claude" : "Off").font(.system(size: 15, weight: .semibold))
-                    Text(m.statusText).font(.system(size: 12)).foregroundStyle(.secondary)
-                }
-                Spacer()
-                if let b = m.battery {
-                    Label("\(b)%", systemImage: b <= 20 ? "battery.25" : "battery.75")
-                        .font(.system(size: 11)).foregroundStyle(b <= 20 ? .red : .secondary)
-                }
-            }
-            HStack(spacing: 6) {
-                ForEach([(nil, "∞"), (15, "15m"), (30, "30m"), (60, "1h"), (120, "2h"), (240, "4h")], id: \.1) { mins, label in
-                    let selected = m.isOn && m.minutes == mins
-                    Button { m.start(minutes: mins) } label: {
-                        Text(label).font(.system(size: 12, weight: .medium))
-                            .frame(maxWidth: .infinity, minHeight: 26)
-                            .background(Capsule().fill(selected ? Color.orange : Color.white.opacity(0.1)))
-                            .foregroundStyle(selected ? .black : .white)
+    func statusCell(_ key: String, _ value: String, _ sub: String, _ color: Color, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(key).font(.system(size: 11)).foregroundStyle(.secondary)
+                Text(value).font(.system(size: 15, weight: .semibold)).foregroundStyle(color)
+                Text(sub.isEmpty ? " " : sub).font(.system(size: 11)).foregroundStyle(.secondary)
+            }.lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 11).frame(width: (openW - 42) / 3, height: statusHeight)
+                .background(Color(red: 13 / 255, green: 13 / 255, blue: 15 / 255))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).help(sub)
+    }
+
+    var statusView: some View {
+        Group {
+            if let error = ops.error {
+                Text(error).font(.system(size: 12)).foregroundStyle(.red).lineLimit(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if let g = ops.g {
+                let f = g.status.factory, d = g.status.decisions, a = g.status.aide
+                HStack(spacing: 1) {
+                    statusCell("Factory", f.label, f.story.map { "on \($0)" } ?? "",
+                               f.state == "stopped" ? .red : f.state == "running" ? .green : .white) { openText(f.file) }
+                    statusCell("Decisions", d.count > 0 ? "\(d.count) open" : "None", decisionAge(d.oldest_h),
+                               d.count > 0 ? Color(nsColor: .systemYellow) : .green) { openText(g.board) }
+                    statusCell("AIDE", a.label, a.detail,
+                               a.state == "ready" ? .green : a.state == "problem" ? Color(nsColor: .systemYellow) : .white) {
+                        NSWorkspace.shared.open(URL(string: "https://delightful-ground-066cd3703.8.azurestaticapps.net")!)
                     }
-                    .buttonStyle(.plain)
-                }
+                }.background(Color.white.opacity(0.15)).clipShape(RoundedRectangle(cornerRadius: 12))
+            } else {
+                Text("Reading status...").font(.system(size: 12)).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            HStack(spacing: 14) {
+        }.frame(height: statusHeight)
+    }
+
+    func decisionAge(_ hours: Double?) -> String {
+        guard let hours else { return "" }
+        let age = hours < 1 ? "\(max(1, Int(hours * 60))) m" : hours > 48 ? "\(Int(hours / 24)) d" : "\(Int(hours)) h"
+        return "oldest " + age
+    }
+
+    var recordHero: some View {
+        HStack(spacing: 20) {
+            Button { rec.on ? rec.stop() : rec.startFromRecordButton() } label: {
+                ZStack {
+                    Circle().fill(rec.on ? Color.red : Color.white.opacity(0.12))
+                    if rec.on {
+                        Circle().stroke(Color.red.opacity(0.22), lineWidth: 6).padding(-3)
+                        Circle().stroke(Color.red.opacity(0.08), lineWidth: 6).padding(-9)
+                        RoundedRectangle(cornerRadius: 6).fill(.white).frame(width: 26, height: 26)
+                    } else {
+                        Circle().stroke(Color.red, lineWidth: 2)
+                        Circle().fill(Color.red).frame(width: 30, height: 30)
+                    }
+                }.frame(width: 92, height: 92)
+            }.buttonStyle(.plain).disabled(tx.running && !rec.on)
+                .accessibilityLabel(rec.on ? "Stop" : "Record")
+                .help(rec.on ? "Stops and transcribes with speakers" : "Records from the microphone until Stop. 3 h cap; stops on sleep or lock. Stays on this Mac.")
+            VStack(alignment: .leading, spacing: rec.on ? 5 : 8) {
+                if rec.on {
+                    Text("● Recording from the mic").font(.system(size: 12, weight: .semibold)).foregroundStyle(.red)
+                    Text(rec.heroClock).font(.system(size: 40, weight: .light).monospacedDigit()).fixedSize()
+                    HStack(spacing: 2) {
+                        ForEach(rec.levels.indices, id: \.self) { index in
+                            Capsule().fill(Color.white.opacity(0.75)).frame(width: 3,
+                                height: CGFloat(3 + (min(0, max(-50, rec.levels[index])) + 50) / 50 * 19))
+                        }
+                    }.frame(height: 22)
+                    Text("Stop saves and transcribes with speakers. Stays on this Mac.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Record").font(.system(size: 20, weight: .semibold))
+                    Text("Records this meeting from the mic until you press Stop. 3 h cap. Stops on sleep or lock. Stays on this Mac.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.padding(.horizontal, 4).frame(height: 130)
+    }
+
+    var txView: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Button(tx.dropping ? "Drop file" : "Transcribe file", action: tx.pick)
+                    .font(.system(size: 11, weight: .semibold)).padding(.horizontal, 8).frame(height: 22)
+                    .background(Capsule().fill(tx.dropping ? Color.orange : Color.white.opacity(0.12)))
+                    .foregroundStyle(tx.dropping ? .black : .white)
+                    .disabled(tx.running).help("Pick an audio or video file, or drop one on the panel.")
+                if !tx.outputs.isEmpty && !tx.running {
+                    Button("Copy", action: tx.copyText).help("Copies the transcript text")
+                    Button("Finder", action: tx.reveal).help("Shows the transcript files in Finder")
+                }
+                if tx.running { ProgressView(value: Double(tx.pct), total: 100).frame(width: 36) }
+                Spacer(minLength: 0)
+                pill("Speakers", tx.speakers) { tx.speakers.toggle() }
+                Button { tx.lang = ["auto": "no", "no": "en", "en": "auto"][tx.lang] ?? "auto" } label: {
+                    Text("Lang: \(tx.lang)").foregroundStyle(.secondary)
+                }.help("auto, no or en. Click to change.")
+            }.font(.system(size: 10)).buttonStyle(.plain).frame(height: 26)
+            if let note = rec.note ?? tx.statusLine {
+                Text(note).font(.system(size: 10)).foregroundStyle(tx.error != nil ? Color.red : .secondary)
+                    .lineLimit(1).truncationMode(.middle).frame(height: rowH).help(tx.file ?? "")
+            }
+        }
+    }
+
+    var awakeRow: some View {
+        HStack(spacing: 6) {
+            Button(action: m.toggle) {
+                Image(systemName: m.isOn ? "cup.and.saucer.fill" : "cup.and.saucer")
+                    .font(.system(size: 15, weight: .medium)).foregroundStyle(m.isOn ? .black : .white)
+                    .frame(width: 30, height: 30)
+                    .background(Circle().fill(m.isOn ? Color.orange : Color.white.opacity(0.12)))
+            }.buttonStyle(.plain).help(m.isOn ? "Turn off" : "Keep awake")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(m.isOn ? "Awake" : m.claudeHolds ? "Awake with Claude" : "Off")
+                    .font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                Text(m.statusText).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+            }.frame(maxWidth: .infinity, alignment: .leading).help(m.statusText)
+            HStack(spacing: 0) {
+                ForEach([(nil, "∞"), (15, "15m"), (30, "30m"), (60, "1h"), (120, "2h"), (240, "4h")], id: \.1) { mins, label in
+                    let selected = m.isOn && !m.overnight && m.minutes == mins
+                    Button { m.start(minutes: mins) } label: {
+                        Text(label).font(.system(size: 11, weight: .medium)).frame(width: 28, height: 24)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Color.orange : .clear))
+                            .foregroundStyle(selected ? .black : .secondary)
+                    }.buttonStyle(.plain)
+                }
+                Button(action: m.startOvernight) {
+                    Image(systemName: "moon.fill").font(.system(size: 11, weight: .medium))
+                        .frame(width: 28, height: 24)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(m.isOn && m.overnight ? Color.orange : .clear))
+                        .foregroundStyle(m.isOn && m.overnight ? .black : .secondary)
+                }.buttonStyle(.plain).opacity(m.onAC ? 1 : 0.35)
+                    .help(m.onAC ? "Overnight until 07:00" : "Plug in the charger")
+                    .accessibilityLabel("Overnight")
+            }.padding(2).background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.07)))
+        }.frame(height: 34)
+    }
+
+    var content: some View {
+        VStack(spacing: 0) {
+            statusView
+            recordHero
+            txView
+            Divider().overlay(Color.white.opacity(0.15)).frame(height: 1).padding(.vertical, 14)
+            awakeRow
+            HStack(spacing: 8) {
                 pill("With Claude", m.withClaude) { m.withClaude.toggle() }
                 pill("Display on", m.keepDisplay) { m.keepDisplay.toggle() }
                 pill("At login", m.openAtLogin) { m.toggleLogin() }
-                Spacer()
-                Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.plain)
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-            }
-        }
+                if let battery = m.battery {
+                    Text("\(battery)%").font(.system(size: 11)).foregroundStyle(battery <= 20 ? .red : .secondary)
+                }
+                Spacer(minLength: 0)
+                Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.secondary)
+            }.frame(height: 22).padding(.top, 12)
+        }.padding(.bottom, 20)
     }
 
     func pill(_ title: String, _ on: Bool, _ action: @escaping () -> Void) -> some View {
@@ -252,12 +899,65 @@ final class Panel: NSPanel {
 final class App: NSObject, NSApplicationDelegate {
     let model = Model()
     let hover = Hover()
+    let ops = Ops()
+    let tx = Transcriber()
+    let rec = Recorder()
+    private var terminationSignal: DispatchSourceSignal?
+    var opsTimer: Timer?
     var panel: Panel!
     var screen: NSScreen?
+    var placedFor = NSRect.zero        // the screen frame the panel was last placed for
     var closeWork: DispatchWorkItem?
-    var last = NSPoint(x: -1, y: -1)
+    var dwellStart: Date?
+    var pinUntil = Date.distantPast    // a menu-bar click keeps the panel open 8 s, so the pointer can travel to it
+
+    // The menu-bar item is visible only during microphone recording. A click opens the panel.
+    lazy var statusItem: NSStatusItem = {
+        let s = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        s.isVisible = false
+        s.button?.target = self; s.button?.action = #selector(badgeClick)
+        return s
+    }()
+    @objc func badgeClick() { pinUntil = Date().addingTimeInterval(8); setExpanded(true, why: "menubar-recording") }
+    func updateBadge() {
+        statusItem.isVisible = rec.on
+        guard rec.on else { return }
+        statusItem.button?.attributedTitle = NSAttributedString(string: " ● REC \(rec.clock) ", attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold), .foregroundColor: NSColor.white, .backgroundColor: NSColor.systemRed])
+        statusItem.button?.toolTip = "Awake is recording. Click to open the panel and press Stop."
+    }
+
+    // awake://card/<id>/approve|kill (the Approve / Kill links in the Morning 1-1 page). A link never acts on its own:
+    // Awake shows the card and asks once; only his click in that dialog runs card-approve (any web page could open the link).
+    func application(_: NSApplication, open urls: [URL]) {
+        for u in urls where u.scheme == "awake" && u.host == "card" {
+            let p = u.pathComponents.filter { $0 != "/" }
+            guard p.count == 2, p[0].range(of: #"^B\d+$"#, options: .regularExpression) != nil, ["approve", "kill"].contains(p[1]) else { NSSound.beep(); continue }
+            let id = p[0], kill = p[1] == "kill"
+            let c = ops.g?.cards.first { $0.id == id }
+            let a = NSAlert()
+            a.messageText = (kill ? "Kill " : "Approve ") + id + "?"
+            a.informativeText = (c.map { $0.summary + "\n\nApprove runs: " + $0.does } ?? "This card is not open any more.")
+            if c == nil { a.runModal(); continue }
+            let why = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24)); why.placeholderString = "why (optional)"
+            if kill { a.accessoryView = why }
+            a.addButton(withTitle: kill ? "Kill" : "Approve"); a.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            if a.runModal() == .alertFirstButtonReturn { ops.card(id, kill ? ["--kill", Ops.killReason(why.stringValue)] : []) }
+        }
+    }
+
+    func applicationWillTerminate(_: Notification) { model.prepareForTermination() }
 
     func applicationDidFinishLaunching(_: Notification) {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in
+            self?.model.prepareForTermination()
+            exit(0)
+        }
+        terminationSignal = source
+        source.resume()
         panel = Panel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .popUpMenu
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
@@ -265,7 +965,20 @@ final class App: NSObject, NSApplicationDelegate {
         panel.isOpaque = false
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
-        panel.contentView = NSHostingView(rootView: NotchView(m: model, h: hover))
+        panel.contentView = NSHostingView(rootView: NotchView(m: model, h: hover, ops: ops, tx: tx, rec: rec))
+        ops.onChange = { [weak self] in self?.resize(); self?.updateBadge() }
+        tx.onChange = { [weak self] in self?.resize() }
+        rec.onChange = { [weak self] in self?.resize(); self?.updateBadge() }
+        rec.onFinished = { [weak self] u in self?.tx.run(u.path, speakersOverride: true, langOverride: "auto") }
+        NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
+            guard let self, !self.hover.expanded else { return }
+            let p = NSEvent.mouseLocation
+            if let s = NSScreen.screens.first(where: { NSMouseInRect(p, $0.frame, false) }) {
+                if NSMouseInRect(p, self.hotRect(s.frame), false) { self.setExpanded(true, why: "click") }
+            }
+        }
+        ops.refresh()
+        Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.ops.refresh() }  // keeps the collapsed tint fresh
         place(on: NSScreen.main ?? NSScreen.screens[0])
         panel.orderFrontRegardless()
 
@@ -276,50 +989,139 @@ final class App: NSObject, NSApplicationDelegate {
         RunLoop.main.add(t, forMode: .common)
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { [weak self] _ in
-            self?.place(on: self?.screen ?? NSScreen.main ?? NSScreen.screens[0])
+            // A resolution or display change can leave self.screen stale (old frame), so pick a live screen.
+            // track() also re-places when the live frame differs from placedFor (26 Nov: panel stuck mid-screen).
+            self?.place(on: NSScreen.main ?? NSScreen.screens[0])
         }
     }
 
     func place(on s: NSScreen) {
         screen = s
+        placedFor = s.frame
         let left = s.auxiliaryTopLeftArea?.width ?? 0, right = s.auxiliaryTopRightArea?.width ?? 0
         hover.hasNotch = s.safeAreaInsets.top > 0 && left > 0
         hover.notch = hover.hasNotch ? CGSize(width: s.frame.width - left - right, height: s.safeAreaInsets.top)
                                      : CGSize(width: 200, height: 0)
+        hover.openH = panelHeight(hover.notch.height, tx, rec)
         let f = s.frame
-        panel.setFrame(NSRect(x: f.midX - panelSize.width / 2, y: f.maxY - panelSize.height,
-                              width: panelSize.width, height: panelSize.height), display: true)
+        panel.setFrame(NSRect(x: f.midX - (openW + 20) / 2, y: f.maxY - (hover.openH + 20),
+                              width: openW + 20, height: hover.openH + 20), display: true)
+    }
+
+    // Fit the fixed status/record controls plus the optional transcription note.
+    func resize() {
+        hover.openH = panelHeight(hover.notch.height, tx, rec)
+        place(on: screen ?? NSScreen.main ?? NSScreen.screens[0])
+    }
+
+    // The notch width plus 40 px each side, and the top 8 px of the screen under the notch.
+    func hotRect(_ f: NSRect) -> NSRect {
+        let w = hover.notch.width + 80, h = max(hover.notch.height, 4) + 8
+        return NSRect(x: f.midX - w / 2, y: f.maxY - h, width: w, height: h + 1)
     }
 
     func track() {
         let p = NSEvent.mouseLocation
-        if p == last { return }
-        last = p
         guard let s = NSScreen.screens.first(where: { NSMouseInRect(p, $0.frame, false) }) else { return }
         let f = s.frame
         if hover.expanded {
-            let open = NSRect(x: f.midX - openSize.width / 2 - 16, y: f.maxY - openSize.height - 16,
-                              width: openSize.width + 32, height: openSize.height + 16)
-            if NSMouseInRect(p, open, false) { closeWork?.cancel(); closeWork = nil }
+            let open = NSRect(x: f.midX - openW / 2 - 16, y: f.maxY - hover.openH - 16,
+                              width: openW + 32, height: hover.openH + 16)
+            // Stays open while the pointer is over the notch zone or the panel. Closes 300 ms after it leaves both.
+            if NSMouseInRect(p, open, false) { pinUntil = .distantPast }   // reached the panel: normal hover rules from here
+            if NSMouseInRect(p, open, false) || NSMouseInRect(p, hotRect(f), false) || Date() < pinUntil { closeWork?.cancel(); closeWork = nil }
             else if closeWork == nil {
                 let w = DispatchWorkItem { [weak self] in self?.setExpanded(false) }
                 closeWork = w
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: w)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
             }
         } else {
-            if s != screen { place(on: s) }
-            let hotW = hover.notch.width + 20, hotH = max(hover.notch.height, 4)
-            let hot = NSRect(x: f.midX - hotW / 2, y: f.maxY - hotH, width: hotW, height: hotH + 1)
-            if NSMouseInRect(p, hot, false) { setExpanded(true) }
+            if s != screen || s.frame != placedFor { place(on: s) }
+            let hot = hotRect(f)
+            // Opens only after the pointer rests 300 ms in the notch zone. A pass-through never opens it. A click is the second trigger.
+            if NSMouseInRect(p, hot, false) {
+                let t0 = dwellStart ?? Date()
+                dwellStart = t0
+                if Date().timeIntervalSince(t0) >= 0.3 { setExpanded(true, why: "rest-300ms") }
+            } else { dwellStart = nil }
         }
     }
 
-    func setExpanded(_ on: Bool) {
-        closeWork?.cancel(); closeWork = nil
+    // Every open is logged with its trigger: ~/Library/Logs/Awake-opens.log. The panel opens for no other reason.
+    func logOpen(_ why: String) {
+        let line = "\(ISO8601DateFormatter().string(from: Date())) open \(why)\n"
+        let f = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Awake-opens.log")
+        if let h = try? FileHandle(forWritingTo: f) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
+        else { try? Data(line.utf8).write(to: f) }
+    }
+
+    func setExpanded(_ on: Bool, why: String = "") {
+        dwellStart = nil; closeWork?.cancel(); closeWork = nil
         guard hover.expanded != on else { return }
+        if on { logOpen(why) }
         hover.expanded = on
         panel.ignoresMouseEvents = !on
+        opsTimer?.invalidate(); opsTimer = nil
+        if on {
+            ops.refresh()
+            opsTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.ops.refresh() }
+        }
     }
+}
+
+// Test-only entry point, deliberately outside the CLI modes and microphone paths.
+if ProcessInfo.processInfo.environment["AWAKE_SELFTEST"] == "overnight" {
+    exit(Model.checkOvernight() ? 0 : 1)
+}
+
+// Awake --snapshot <file.png>: renders the open panel with live numbers to a PNG and exits. For checks and judges.
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--snapshot" {
+    Model.backlight = nil // Snapshots must never change the real keyboard backlight.
+    let env = ProcessInfo.processInfo.environment
+    if let fake = env["AWAKE_FAKE_AC"], ["0", "1"].contains(fake) { Model.onACProvider = { fake == "1" } }
+    let m = Model(monitorPower: false), h = Hover(), ops = Ops(), tx = Transcriber(), rec = Recorder()
+    if env["AWAKE_SNAPSHOT_STATE"] == "overnight" { m.startOvernight() }
+    if env["AWAKE_SNAPSHOT_STATE"] == "hint" {
+        Model.onACProvider = { false }; m.startOvernight()
+    }
+    if env["AWAKE_SNAPSHOT_STATE"] == "ended" {
+        Model.onACProvider = { true }; m.startOvernight()
+        Model.onACProvider = { false }; m.powerChanged()
+    }
+    let (g, e) = Ops.load()
+    if let g { ops.setForSnapshot(g) } else { FileHandle.standardError.write(Data((e ?? "load failed").utf8)); exit(1) }
+    h.expanded = true; h.notch = CGSize(width: 200, height: 32); h.hasNotch = true
+    h.openH = panelHeight(h.notch.height, tx, rec)
+    MainActor.assumeIsolated {
+        let r = ImageRenderer(content: NotchView(m: m, h: h, ops: ops, tx: tx, rec: rec).environment(\.colorScheme, .dark).background(Color(white: 0.2)))
+        r.scale = 2
+        guard let cg = r.cgImage, let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else { exit(1) }
+        try! png.write(to: URL(fileURLWithPath: CommandLine.arguments[2]))
+    }
+    exit(0)
+}
+
+// Awake --card <id> [--edit | --kill [why]]: retains the card command path and prints its final output line.
+if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--card" {
+    let ops = Ops(), id = CommandLine.arguments[2], rest = Array(CommandLine.arguments.dropFirst(3))
+    let (g, e) = Ops.load()
+    guard let g else { FileHandle.standardError.write(Data((e ?? "load failed").utf8)); exit(1) }
+    ops.setForSnapshot(g)
+    if rest.first == "--kill" { ops.killWhy = rest.dropFirst().joined(separator: " "); ops.kill(id) } else { ops.card(id, rest) }  // same card operation as the URL confirmation dialog
+    while ops.cardBusy.contains(id) { RunLoop.main.run(until: Date().addingTimeInterval(0.2)) }
+    print(ops.cardMsg[id] ?? "no message"); exit(0)
+}
+
+// Awake --transcribe <file> [--speakers] [--lang no|en|auto]: runs the same Transcriber the panel button runs, prints the
+// status lines it would show and the output paths, and exits. For checks.
+if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--transcribe" {
+    let tx = Transcriber(), a = Array(CommandLine.arguments.dropFirst(3))
+    let lang = a.firstIndex(of: "--lang").flatMap { $0 + 1 < a.count ? a[$0 + 1] : nil } ?? "auto"
+    var last = ""
+    tx.run(CommandLine.arguments[2], speakersOverride: a.contains("--speakers"), langOverride: lang)   // does not touch his saved toggles
+    while tx.running { RunLoop.main.run(until: Date().addingTimeInterval(0.2)); if let s = tx.statusLine, s != last { last = s; print(s) } }
+    print(tx.statusLine ?? "no status"); tx.outputs.forEach { print($0) }
+    exit(tx.error == nil && tx.outputs.count == 3 ? 0 : 1)
 }
 
 let app = NSApplication.shared
