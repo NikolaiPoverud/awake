@@ -7,7 +7,7 @@ app=build/Awake.app
 [ -d "$app" ] && find "$app" -delete
 mkdir -p "$app/Contents/MacOS"
 cp Info.plist "$app/Contents/Info.plist"
-mkdir -p "$app/Contents/Resources" && cp ops-glance.py "$app/Contents/Resources/"
+mkdir -p "$app/Contents/Resources" && cp ops-glance.py claude-usage.py "$app/Contents/Resources/"
 swiftc -O main.swift -o "$app/Contents/MacOS/Awake"
 codesign -s - --force "$app"
 pkill -x Awake 2>/dev/null || true

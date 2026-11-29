@@ -16,7 +16,7 @@ Awake lives behind the notch. Move the pointer to the notch and a small panel dr
 - **Battery guard.** On battery at 20% or less, Awake turns itself off.
 - **Display on.** Choose if manual mode keeps the screen on too.
 
-One Swift file plus a Python status reader. No third-party dependencies.
+One Swift file plus Python status readers. No third-party dependencies.
 
 ## Install
 
@@ -47,6 +47,18 @@ Each session writes one line to `~/.claude/awake/<session id>`. Awake reads that
 pmset -g assertions | grep Claude
 ```
 
+## Claude usage
+
+The panel shows Claude Code plan usage for the 5-hour and weekly windows, with local reset times. Weekly resets more than 24 hours away show the weekday. Missing or expired windows show no numbers; when neither is available the row says “No usage data”. Usage refreshes every 60 seconds.
+
+Awake reads `rate_limits` from the local status-line JSON at `~/.claude/cache/statusline.json`. It makes no network requests. On other Macs, create `~/.claude/cache` and add this line to your status-line command script after reading stdin into `$input`:
+
+```sh
+printf '%s' "$input" > ~/.claude/cache/statusline.json
+```
+
+Alternatively, set `AWAKE_USAGE_FILE` in the environment used to launch Awake to the JSON file you already save. The row shows overall plan usage; there is no per-model split.
+
 ## Limits
 
 - Closing the lid sleeps the Mac anyway, unless an external display is connected.
@@ -59,7 +71,7 @@ Quit from the panel, delete `~/Applications/Awake.app`, and remove the six `awak
 
 ## Check
 
-`./check-record.sh` checks the single Record-button mic entry point. `./check-status.sh` checks status and cards using isolated fixtures and cache. `swiftc -typecheck main.swift` checks Swift without launching Awake.
+`./check-usage.sh` checks Claude usage formatting and missing or stale data with local fixtures. `./check-record.sh` checks the single Record-button mic entry point. `./check-status.sh` checks status and cards using isolated fixtures and cache. `swiftc -typecheck main.swift` checks Swift without launching Awake.
 
 `./check.sh` runs the hook installer twice and the hook script against a throwaway home folder. It never touches your real settings.
 

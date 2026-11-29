@@ -408,6 +408,48 @@ struct Glance: Decodable {
 let glanceScript = Bundle.main.path(forResource: "ops-glance", ofType: "py")
     ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("src/Awake/ops-glance.py").path
 
+// Local read-only Claude usage. Failures remain neutral and never affect the badge.
+let usageScript = Bundle.main.path(forResource: "claude-usage", ofType: "py")
+    ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("src/Awake/claude-usage.py").path
+
+final class Usage: ObservableObject {
+    @Published private(set) var text = ""
+    private var timer: Timer?
+
+    init(monitor: Bool = true) {
+        guard monitor else { return }
+        refresh()
+        let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in self?.refresh() }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    deinit { timer?.invalidate() }
+
+    static func load() -> String {
+        struct Output: Decodable { let text: String }
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        p.arguments = [usageScript]
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return "" }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return "" }
+        return (try? JSONDecoder().decode(Output.self, from: data).text) ?? ""
+    }
+
+    func refresh() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let text = Self.load()
+            DispatchQueue.main.async { self?.text = text }
+        }
+    }
+
+    func loadForSnapshot() { text = Self.load() }
+}
+
 final class Ops: ObservableObject {
     @Published private(set) var g: Glance?
     @Published private(set) var error: String?
@@ -661,10 +703,11 @@ final class Hover: ObservableObject {
 
 let openW: CGFloat = 480
 let statusHeight: CGFloat = 72
+let usageHeight: CGFloat = 22
 let rowH: CGFloat = 20
 // Same content geometry for the live panel and --snapshot, including the optional note.
 func panelHeight(_ notch: CGFloat, _ tx: Transcriber, _ rec: Recorder) -> CGFloat {
-    max(notch, 12) + 8 + statusHeight + 130 + 26
+    max(notch, 12) + 8 + statusHeight + usageHeight + 130 + 26
         + (tx.statusLine == nil && rec.note == nil ? 0 : rowH) + 29 + 34 + 12 + 22 + 20
 }
 
@@ -672,6 +715,7 @@ struct NotchView: View {
     @ObservedObject var m: Model
     @ObservedObject var h: Hover
     @ObservedObject var ops: Ops
+    @ObservedObject var usage: Usage
     @ObservedObject var tx: Transcriber
     @ObservedObject var rec: Recorder
     let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -869,6 +913,12 @@ struct NotchView: View {
     var content: some View {
         VStack(spacing: 0) {
             statusView
+            HStack(spacing: 8) {
+                Text("Claude").foregroundStyle(.secondary)
+                Text(usage.text.isEmpty ? "No usage data" : usage.text)
+                    .monospacedDigit().foregroundStyle(usage.text.isEmpty ? Color.secondary : Color.white)
+                Spacer(minLength: 0)
+            }.font(.system(size: 12)).lineLimit(1).frame(height: usageHeight)
             recordHero
             txView
             Divider().overlay(Color.white.opacity(0.15)).frame(height: 1).padding(.vertical, 14)
@@ -903,6 +953,7 @@ final class App: NSObject, NSApplicationDelegate {
     let model = Model()
     let hover = Hover()
     let ops = Ops()
+    let usage = Usage()
     let tx = Transcriber()
     let rec = Recorder()
     private var terminationSignal: DispatchSourceSignal?
@@ -968,7 +1019,7 @@ final class App: NSObject, NSApplicationDelegate {
         panel.isOpaque = false
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
-        panel.contentView = NSHostingView(rootView: NotchView(m: model, h: hover, ops: ops, tx: tx, rec: rec))
+        panel.contentView = NSHostingView(rootView: NotchView(m: model, h: hover, ops: ops, usage: usage, tx: tx, rec: rec))
         ops.onChange = { [weak self] in self?.resize(); self?.updateBadge() }
         tx.onChange = { [weak self] in self?.resize() }
         rec.onChange = { [weak self] in self?.resize(); self?.updateBadge() }
@@ -1091,12 +1142,14 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--snapshot" {
         Model.onACProvider = { true }; m.startOvernight()
         Model.onACProvider = { false }; m.powerChanged()
     }
+    let usage = Usage(monitor: false)
+    usage.loadForSnapshot()
     let (g, e) = Ops.load()
     if let g { ops.setForSnapshot(g) } else { FileHandle.standardError.write(Data((e ?? "load failed").utf8)); exit(1) }
     h.expanded = true; h.notch = CGSize(width: 200, height: 32); h.hasNotch = true
     h.openH = panelHeight(h.notch.height, tx, rec)
     MainActor.assumeIsolated {
-        let r = ImageRenderer(content: NotchView(m: m, h: h, ops: ops, tx: tx, rec: rec).environment(\.colorScheme, .dark).background(Color(white: 0.2)))
+        let r = ImageRenderer(content: NotchView(m: m, h: h, ops: ops, usage: usage, tx: tx, rec: rec).environment(\.colorScheme, .dark).background(Color(white: 0.2)))
         r.scale = 2
         guard let cg = r.cgImage, let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else { exit(1) }
         try! png.write(to: URL(fileURLWithPath: CommandLine.arguments[2]))
