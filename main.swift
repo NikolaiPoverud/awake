@@ -400,7 +400,7 @@ struct Glance: Decodable {
     struct Card: Decodable { let id: String; let type: String; let state: String; let summary: String; let does: String
                              let age_h: Double?; let error: String?; let open: String?
                              let source: String?; let source_open: [String]? }
-    let board: String; let status: Status
+    let board: String; let status: Status?
     let cards: [Card]; let max_cards: Int?; let card_approve: String
 }
 
@@ -466,9 +466,9 @@ final class Ops: ObservableObject {
     enum Alert { case none, orange, red }
     var alert: Alert {
         if error != nil { return .red }
-        guard let g else { return .none }
-        if g.status.factory.state == "stopped" { return .red }
-        if g.status.decisions.count > 0 || g.status.aide.state == "problem" { return .orange }
+        guard let status = g?.status else { return .none }
+        if status.factory.state == "stopped" { return .red }
+        if status.decisions.count > 0 || status.aide.state == "problem" { return .orange }
         return .none
     }
 }
@@ -740,8 +740,8 @@ struct NotchView: View {
             if let error = ops.error {
                 Text(error).font(.system(size: 12)).foregroundStyle(.red).lineLimit(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
-            } else if let g = ops.g {
-                let f = g.status.factory, d = g.status.decisions, a = g.status.aide
+            } else if let g = ops.g, let status = g.status {
+                let f = status.factory, d = status.decisions, a = status.aide
                 HStack(spacing: 1) {
                     statusCell("Factory", f.label, f.story.map { "on \($0)" } ?? "",
                                f.state == "stopped" ? .red : f.state == "running" ? .green : .white) { openText(f.file) }
@@ -752,6 +752,9 @@ struct NotchView: View {
                         NSWorkspace.shared.open(URL(string: "https://delightful-ground-066cd3703.8.azurestaticapps.net")!)
                     }
                 }.background(Color.white.opacity(0.15)).clipShape(RoundedRectangle(cornerRadius: 12))
+            } else if ops.g != nil {
+                Text("No ops data").font(.system(size: 12)).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 Text("Reading status...").font(.system(size: 12)).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)

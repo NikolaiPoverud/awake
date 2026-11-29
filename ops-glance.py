@@ -7,6 +7,9 @@ import json, os, re, glob, datetime as dt
 import urllib.request, urllib.error
 from pathlib import Path
 OPS = os.environ.get("OPS_DIR") or os.path.expanduser("~/.claude/ops")
+if not os.path.isdir(OPS):
+    print(json.dumps({"board": "", "cards": [], "max_cards": None, "card_approve": "", "status": None}))
+    raise SystemExit(0)
 P = lambda *a: os.path.join(OPS, *a)
 now = dt.datetime.now(dt.timezone.utc)
 def ts(s):

@@ -5,6 +5,15 @@ cd "$(dirname "$0")"
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 export OPS_DIR="$T/ops" STATUS_DIR="$T/status" AIDE_HEALTH_URL="file://$T/health.json" AIDE_LOCAL="$T/local.md" AWAKE_CACHE="$T/cache"
+OPS_DIR="$T/nonexistent" python3 ops-glance.py > "$T/no-ops.json" 2> "$T/no-ops.err"
+python3 - "$T/no-ops.json" "$T/no-ops.err" <<'PY'
+import json,sys
+from pathlib import Path
+g=json.load(open(sys.argv[1]))
+assert g==dict(board='',cards=[],max_cards=None,card_approve='',status=None), g
+assert Path(sys.argv[2]).read_text()=='', 'missing ops directory must be quiet'
+print('OK status: nonexistent OPS_DIR returns empty JSON quietly with exit 0')
+PY
 mkdir -p "$OPS_DIR/bin" "$OPS_DIR/cards" "$STATUS_DIR"
 python3 - <<'PY'
 import datetime as dt, json, os
