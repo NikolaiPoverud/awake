@@ -61,7 +61,7 @@ Alternatively, set `AWAKE_USAGE_FILE` in the environment used to launch Awake to
 
 ## Limits
 
-- Closing the lid sleeps the Mac anyway, unless an external display is connected.
+- Closing the lid sleeps the Mac anyway, unless an external display is connected or Overnight is on (it keeps the Mac running with the lid closed while on the charger).
 - Esc-interrupt fires no hook, so a session can stay "busy". Awake ignores a busy file that has not changed for 30 minutes. A tool call refreshes it.
 - Awake checks the pointer position 20 times a second to open the panel. It uses close to 0% CPU and needs no Accessibility permission.
 

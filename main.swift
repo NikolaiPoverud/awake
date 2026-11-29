@@ -151,7 +151,8 @@ final class Model: ObservableObject {
         overnightEnded = false
         guard onAC else { chargerHint = true; return }
         stop()
-        if IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+        // PreventSystemSleep, not PreventUserIdleSystemSleep: it also holds through a lid close (DarkWake). AC only, as Overnight is.
+        if IOPMAssertionCreateWithName(kIOPMAssertionTypePreventSystemSleep as CFString,
                                        IOPMAssertionLevel(kIOPMAssertionLevelOn),
                                        "Awake Overnight" as CFString, &assertion) != kIOReturnSuccess {
             assertion = 0; NSSound.beep(); return
@@ -315,7 +316,7 @@ extension Model {
                   let entries = table?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else { return nil }
             return (entries[NSNumber(value: getpid())] ?? []).contains {
                 $0[kIOPMAssertionNameKey] as? String == "Awake Overnight"
-                    && $0[kIOPMAssertionTypeKey] as? String == kIOPMAssertionTypePreventUserIdleSystemSleep
+                    && $0[kIOPMAssertionTypeKey] as? String == kIOPMAssertionTypePreventSystemSleep
             }
         }
         let savedProvider = onACProvider
