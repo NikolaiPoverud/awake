@@ -613,7 +613,7 @@ final class Transcriber: ObservableObject {
 // MARK: - Record (26 Nov 2026, "no its for transcribing meetings in person")
 // Rule: Awake records from the microphone ONLY when Nikolai presses Record in the panel. No CLI flag, no URL, no timer,
 // no agent and no AppleScript can start it. check-record.sh fails if startFromRecordButton() gets a second caller.
-// Stops on Stop, on sleep, on screen lock, on quit, and after 3 h. The file stays in ~/Documents/Meetings.
+// Stops on Stop, on sleep, on screen lock, on quit, and after 3 h. The file goes to ~/Documents/Meetings, which is OneDrive Dev/Meetings.
 
 final class Recorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
     static let cap: TimeInterval = 3 * 3600
@@ -829,7 +829,7 @@ struct NotchView: View {
                 }.frame(width: 92, height: 92)
             }.buttonStyle(.plain).disabled(tx.running && !rec.on)
                 .accessibilityLabel(rec.on ? "Stop" : "Record")
-                .help(rec.on ? "Stops and transcribes with speakers" : "Records from the microphone until Stop. 3 h cap; stops on sleep or lock. Stays on this Mac.")
+                .help(rec.on ? "Stops and transcribes with speakers" : "Records from the microphone until Stop. 3 h cap; stops on sleep or lock. Saves to OneDrive Dev/Meetings. Tell people before you record.")
             VStack(alignment: .leading, spacing: rec.on ? 5 : 8) {
                 if rec.on {
                     Text("● Recording from the mic").font(.system(size: 12, weight: .semibold)).foregroundStyle(.red)
@@ -840,12 +840,14 @@ struct NotchView: View {
                                 height: CGFloat(3 + (min(0, max(-50, rec.levels[index])) + 50) / 50 * 19))
                         }
                     }.frame(height: 22)
-                    Text("Stop saves and transcribes with speakers. Stays on this Mac.")
+                    Text("Stop saves to OneDrive Dev/Meetings and transcribes with speakers.")
                         .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text("Record").font(.system(size: 20, weight: .semibold))
-                    Text("Records this meeting from the mic until you press Stop. 3 h cap. Stops on sleep or lock. Stays on this Mac.")
+                    Text("Records from the mic until Stop. 3 h cap. Stops on sleep or lock. Saves to OneDrive Dev/Meetings.")
                         .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                    Text("Tell people before you record.")
+                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(.orange)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }.padding(.horizontal, 4).frame(height: 130)
