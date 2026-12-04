@@ -9,6 +9,7 @@ import IOKit.ps
 import ServiceManagement
 import UniformTypeIdentifiers
 import AVFoundation
+import CoreAudio
 
 protocol KeyboardBacklight {
     func level() -> Float?
@@ -613,10 +614,10 @@ final class Transcriber: ObservableObject {
 // MARK: - Record (26 Nov 2026, "no its for transcribing meetings in person")
 // Rule: Awake records from the microphone ONLY when Nikolai presses Record in the panel. No CLI flag, no URL, no timer,
 // no agent and no AppleScript can start it. check-record.sh fails if startFromRecordButton() gets a second caller.
-// Stops on Stop, on sleep, on screen lock, on quit, and after 3 h. The file goes to ~/Documents/Meetings, which is OneDrive Dev/Meetings.
+// Stops on Stop, on sleep, on screen lock, and on quit; rolls over hourly. The file goes to ~/Documents/Meetings, which is OneDrive Dev/Meetings.
 
 final class Recorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
-    static let cap: TimeInterval = 3 * 3600
+    static let cap: TimeInterval = 3600
     static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Meetings")
     @Published private(set) var on = false
     @Published private(set) var elapsed: TimeInterval = 0
@@ -625,6 +626,16 @@ final class Recorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
     private var rec: AVAudioRecorder?
     private var tick: Timer?
     private var hold: IOPMAssertionID = 0
+    private var userStopped = true
+    private var segments: [URL] = []
+    private var sessionStem = ""
+    private var segmentNumber = 0
+    private var elapsedBase: TimeInterval = 0
+    private var sessionID = UUID()
+    private var routeListener: AudioObjectPropertyListenerBlock?
+    private static let routeProperties: [AudioObjectPropertySelector] = [
+        kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDevices
+    ]
     var onChange: (() -> Void)?
     var onFinished: ((URL) -> Void)?   // runs transcribe on the file
 
@@ -650,42 +661,212 @@ final class Recorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
     }
 
     private func begin() {
-        try? FileManager.default.createDirectory(at: Recorder.dir, withIntermediateDirectories: true)
+        guard !on else { return }
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd-HHmmss"
-        let url = Recorder.dir.appendingPathComponent(f.string(from: Date()) + ".m4a")
-        let settings: [String: Any] = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 32000]
-        guard let r = try? AVAudioRecorder(url: url, settings: settings) else { note = "Could not open the recorder"; onChange?(); return }
-        r.delegate = self
-        r.isMeteringEnabled = true
-        guard r.record(forDuration: Recorder.cap) else { note = "Recording did not start"; onChange?(); return }
-        rec = r; on = true; elapsed = 0; note = nil
+        sessionStem = f.string(from: Date())
+        sessionID = UUID(); segmentNumber = 0; segments = []; elapsedBase = 0
+        userStopped = false; on = true; elapsed = 0; note = nil
         levels = Array(repeating: -50, count: 20)
+        log("recording started device=\(defaultInputName())")
+        observeRoutes()
+        openSegment()
         // An idle display sleep or auto-lock would stop a long meeting, so the screen stays on while recording.
         // A lock or sleep he triggers himself still stops it.
         if IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
                                        "Awake: recording a meeting" as CFString, &hold) != kIOReturnSuccess { hold = 0 }
         tick = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            guard let self, let r = self.rec else { return }
+            guard let self, self.on, !self.userStopped else { return }
+            guard let r = self.rec else { self.openSegment(); return }
+            if !r.isRecording {
+                self.recover(r, reason: "tick isRecording=false ok=unknown")
+                return
+            }
             r.updateMeters()
             self.levels.removeFirst(); self.levels.append(r.averagePower(forChannel: 0))
-            self.elapsed = r.currentTime; self.onChange?()
+            self.elapsed = max(self.elapsed, self.elapsedBase + r.currentTime)
+            self.onChange?()
         }
         onChange?()
     }
 
+    // The only recorder constructor. Failure leaves the session on; the next tick retries.
+    private func openSegment() {
+        guard on, !userStopped, rec == nil else { return }
+        do {
+            try FileManager.default.createDirectory(at: Recorder.dir, withIntermediateDirectories: true)
+            var url: URL
+            repeat {
+                segmentNumber += 1
+                let suffix = segmentNumber == 1 ? "" : "-p\(segmentNumber)"
+                url = Recorder.dir.appendingPathComponent(sessionStem + suffix + ".caf")
+            } while FileManager.default.fileExists(atPath: url.path)
+            // PCM survives a route failure without needing an AAC container index at the end.
+            let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000,
+                AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false]
+            segments.append(url) // Keep even a failed segment; never delete captured audio.
+            let r = try AVAudioRecorder(url: url, settings: settings)
+            r.delegate = self; r.isMeteringEnabled = true
+            guard r.record(forDuration: Recorder.cap) else {
+                r.delegate = nil; r.stop()
+                note = "Recording unavailable; retrying every second"
+                log("segment start failed file=\(url.path) device=\(defaultInputName())")
+                onChange?(); return
+            }
+            rec = r; note = nil
+            log("segment start file=\(url.path) device=\(defaultInputName())")
+        } catch {
+            note = "Recording unavailable; retrying every second"
+            log("segment open failed error=\(error) device=\(defaultInputName())")
+        }
+        onChange?()
+    }
+
+    private func closeSegment() {
+        guard let r = rec else { return }
+        let duration = max(r.currentTime, elapsed - elapsedBase)
+        // Detach before stop: a late callback from this segment must not close its replacement.
+        r.delegate = nil; r.stop(); rec = nil
+        var savedDuration = duration
+        if let file = try? AVAudioFile(forReading: r.url) {
+            savedDuration = max(savedDuration, Double(file.length) / file.processingFormat.sampleRate)
+        }
+        elapsedBase += savedDuration; elapsed = elapsedBase
+    }
+
+    private func recover(_ r: AVAudioRecorder, reason: String) {
+        guard on, !userStopped, rec === r else { return }
+        log("recorder died \(reason) file=\(r.url.path) device=\(defaultInputName())")
+        closeSegment()
+        openSegment()
+    }
+
     func stop(_ why: String = "stop") {
-        guard on, let r = rec else { return }
-        note = why == "stop" ? nil : "Stopped: \(why)"
-        r.stop()   // the delegate finishes the file and hands it on
+        guard on, !userStopped else { return }
+        userStopped = true
+        log("stop requested reason=\(why)")
+        removeRouteListeners()
+        tick?.invalidate(); tick = nil
+        // stop() synchronously finalizes the last file, including on quit; no delegate is required.
+        closeSegment()
+        if hold != 0 { IOPMAssertionRelease(hold); hold = 0 }
+        on = false; note = why == "stop" ? nil : "Stopped: \(why)"
+        let result = joinSegments()
+        onChange?()
+        if let result { onFinished?(result) }
     }
 
     func audioRecorderDidFinishRecording(_ r: AVAudioRecorder, successfully ok: Bool) {
-        DispatchQueue.main.async {
-            if self.note == nil && self.elapsed >= Recorder.cap - 5 { self.note = "Stopped: 3 h cap" }
-            if self.hold != 0 { IOPMAssertionRelease(self.hold); self.hold = 0 }
-            self.tick?.invalidate(); self.tick = nil; self.rec = nil; self.on = false
-            self.onChange?()
-            if ok { self.onFinished?(r.url) } else { self.note = "Recording failed" }
+        DispatchQueue.main.async { [weak self] in
+            self?.recover(r, reason: "didFinish ok=\(ok)")
+        }
+    }
+
+    func audioRecorderEncodeErrorDidOccur(_ r: AVAudioRecorder, error: Error?) {
+        DispatchQueue.main.async { [weak self] in
+            self?.recover(r, reason: "encodeError ok=unknown error=\(String(describing: error))")
+        }
+    }
+
+    private func defaultInputName() -> String {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var device = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
+            &size, &device) == noErr, device != 0 else { return "unavailable" }
+        address.mSelector = kAudioObjectPropertyName
+        var name: Unmanaged<CFString>?
+        size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &name) == noErr,
+              let name else { return "unknown" }
+        return name.takeRetainedValue() as String
+    }
+
+    private func observeRoutes() {
+        let id = sessionID
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, self.on, !self.userStopped, self.sessionID == id else { return }
+            self.log("route change device=\(self.defaultInputName())")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, self.on, !self.userStopped, self.sessionID == id else { return }
+                if let r = self.rec, !r.isRecording {
+                    self.recover(r, reason: "route change isRecording=false ok=unknown")
+                } else if self.rec == nil { self.openSegment() }
+            }
+        }
+        routeListener = listener
+        for property in Self.routeProperties {
+            var address = AudioObjectPropertyAddress(mSelector: property,
+                mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
+            if status != noErr { log("route listener add failed property=\(property) status=\(status)") }
+        }
+    }
+
+    private func removeRouteListeners() {
+        guard let listener = routeListener else { return }
+        for property in Self.routeProperties {
+            var address = AudioObjectPropertyAddress(mSelector: property,
+                mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            let status = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
+            if status != noErr { log("route listener remove failed property=\(property) status=\(status)") }
+        }
+        routeListener = nil
+    }
+
+    private func log(_ message: String) {
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Awake-record.log")
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: url.path) {
+                guard FileManager.default.createFile(atPath: url.path, contents: nil) else { return }
+            }
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data("\(ISO8601DateFormatter().string(from: Date())) \(message)\n".utf8))
+        } catch { NSLog("Awake record log failed: %@", String(describing: error)) }
+    }
+
+    private func joinSegments() -> URL? {
+        guard let first = segments.first else { log("join result: no segments"); return nil }
+        let joined = first.deletingPathExtension().appendingPathExtension("joined.caf")
+        var output: AVAudioFile?
+        var usable: [URL] = []
+        var frames: AVAudioFramePosition = 0
+        do {
+            for url in segments {
+                let input: AVAudioFile
+                do { input = try AVAudioFile(forReading: url) }
+                catch { log("join skip unreadable file=\(url.path) error=\(error)"); continue }
+                guard input.length > 0 else { log("join skip empty file=\(url.path)"); continue }
+                if output == nil {
+                    output = try AVAudioFile(forWriting: joined, settings: input.fileFormat.settings,
+                        commonFormat: input.processingFormat.commonFormat, interleaved: input.processingFormat.isInterleaved)
+                }
+                guard let buffer = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: 16384) else {
+                    log("join skip buffer allocation file=\(url.path)"); continue
+                }
+                var copied: AVAudioFramePosition = 0
+                while input.framePosition < input.length {
+                    // A damaged tail must not discard frames already copied, or any later segment.
+                    do { try input.read(into: buffer) }
+                    catch { log("join damaged tail file=\(url.path) copied=\(copied) error=\(error)"); break }
+                    guard buffer.frameLength > 0 else { break }
+                    try output?.write(from: buffer)
+                    copied += AVAudioFramePosition(buffer.frameLength)
+                }
+                if copied > 0 { usable.append(url); frames += copied }
+            }
+            output = nil // Finalize the joined file before transcription opens it.
+            let result = usable.count == 1 ? usable[0] : (frames > 0 ? joined : first)
+            log("join result file=\(result.path) usable=\(usable.count)/\(segments.count) frames=\(frames)")
+            return result
+        } catch {
+            output = nil
+            log("join result failed error=\(error); fallback=\(first.path)")
+            return first
         }
     }
 
@@ -829,7 +1010,7 @@ struct NotchView: View {
                 }.frame(width: 92, height: 92)
             }.buttonStyle(.plain).disabled(tx.running && !rec.on)
                 .accessibilityLabel(rec.on ? "Stop" : "Record")
-                .help(rec.on ? "Stops and transcribes with speakers" : "Records from the microphone until Stop. 3 h cap; stops on sleep or lock. Saves to OneDrive Dev/Meetings. Tell people before you record.")
+                .help(rec.on ? "Stops and transcribes with speakers" : "Records from the microphone until Stop; stops on sleep or lock. Saves to OneDrive Dev/Meetings. Tell people before you record.")
             VStack(alignment: .leading, spacing: rec.on ? 5 : 8) {
                 if rec.on {
                     Text("● Recording from the mic").font(.system(size: 12, weight: .semibold)).foregroundStyle(.red)
@@ -844,7 +1025,7 @@ struct NotchView: View {
                         .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text("Record").font(.system(size: 20, weight: .semibold))
-                    Text("Records from the mic until Stop. 3 h cap. Stops on sleep or lock. Saves to OneDrive Dev/Meetings.")
+                    Text("Records from the mic until Stop. Stops on sleep or lock. Saves to OneDrive Dev/Meetings.")
                         .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(3).fixedSize(horizontal: false, vertical: true)
                     Text("Tell people before you record.")
                         .font(.system(size: 11, weight: .semibold)).foregroundStyle(.orange)
