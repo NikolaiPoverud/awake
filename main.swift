@@ -618,7 +618,7 @@ final class Transcriber: ObservableObject {
 
 final class Recorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
     static let cap: TimeInterval = 3600
-    static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Meetings")
+    static var dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Meetings")
     @Published private(set) var on = false
     @Published private(set) var elapsed: TimeInterval = 0
     @Published private(set) var levels = Array(repeating: Float(-50), count: 20)
@@ -636,6 +636,8 @@ final class Recorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
     private static let routeProperties: [AudioObjectPropertySelector] = [
         kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDevices
     ]
+    var recorderFactory: (URL, [String: Any]) throws -> AVAudioRecorder = { try AVAudioRecorder(url: $0, settings: $1) }   // test seam: no mic
+    private(set) var segmentOpenTimes: [Date] = []
     var onChange: (() -> Void)?
     var onFinished: ((URL) -> Void)?   // runs transcribe on the file
 
@@ -705,7 +707,7 @@ final class Recorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
                 AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
                 AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false]
             segments.append(url) // Keep even a failed segment; never delete captured audio.
-            let r = try AVAudioRecorder(url: url, settings: settings)
+            let r = try recorderFactory(url, settings)
             r.delegate = self; r.isMeteringEnabled = true
             guard r.record(forDuration: Recorder.cap) else {
                 r.delegate = nil; r.stop()
@@ -713,7 +715,7 @@ final class Recorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
                 log("segment start failed file=\(url.path) device=\(defaultInputName())")
                 onChange?(); return
             }
-            rec = r; note = nil
+            rec = r; note = nil; segmentOpenTimes.append(Date())
             log("segment start file=\(url.path) device=\(defaultInputName())")
         } catch {
             note = "Recording unavailable; retrying every second"
@@ -751,9 +753,17 @@ final class Recorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
         closeSegment()
         if hold != 0 { IOPMAssertionRelease(hold); hold = 0 }
         on = false; note = why == "stop" ? nil : "Stopped: \(why)"
-        let result = joinSegments()
         onChange?()
-        if let result { onFinished?(result) }
+        let segs = segments
+        // Quit must join before the process exits. Any other stop joins off the main thread so the UI does not freeze.
+        if why == "quit" {
+            if let result = joinSegments(segs) { onFinished?(result) }
+        } else {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self, let result = self.joinSegments(segs) else { return }
+                DispatchQueue.main.async { self.onFinished?(result) }
+            }
+        }
     }
 
     func audioRecorderDidFinishRecording(_ r: AVAudioRecorder, successfully ok: Bool) {
@@ -785,16 +795,7 @@ final class Recorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
 
     private func observeRoutes() {
         let id = sessionID
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            guard let self, self.on, !self.userStopped, self.sessionID == id else { return }
-            self.log("route change device=\(self.defaultInputName())")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self, self.on, !self.userStopped, self.sessionID == id else { return }
-                if let r = self.rec, !r.isRecording {
-                    self.recover(r, reason: "route change isRecording=false ok=unknown")
-                } else if self.rec == nil { self.openSegment() }
-            }
-        }
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.handleRouteChange(id) }
         routeListener = listener
         for property in Self.routeProperties {
             var address = AudioObjectPropertyAddress(mSelector: property,
@@ -804,7 +805,24 @@ final class Recorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
         }
     }
 
+
+    private func handleRouteChange(_ id: UUID) {
+        guard on, !userStopped, sessionID == id else { return }
+        log("route change device=\(defaultInputName())")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.on, !self.userStopped, self.sessionID == id else { return }
+            if let r = self.rec, !r.isRecording {
+                self.recover(r, reason: "route change isRecording=false ok=unknown")
+            } else if self.rec == nil { self.openSegment() }
+        }
+    }
+
+    // Test seams for --verify (AWAKE_SELFTEST=segments). Same code paths as the app, no microphone.
+    func testBegin() { begin() }
+    func testRouteChange() { handleRouteChange(sessionID) }
+
     private func removeRouteListeners() {
+
         guard let listener = routeListener else { return }
         for property in Self.routeProperties {
             var address = AudioObjectPropertyAddress(mSelector: property,
@@ -829,7 +847,7 @@ final class Recorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
         } catch { NSLog("Awake record log failed: %@", String(describing: error)) }
     }
 
-    private func joinSegments() -> URL? {
+    private func joinSegments(_ segments: [URL]) -> URL? {
         guard let first = segments.first else { log("join result: no segments"); return nil }
         let joined = first.deletingPathExtension().appendingPathExtension("joined.caf")
         var output: AVAudioFile?
@@ -1305,6 +1323,103 @@ final class App: NSObject, NSApplicationDelegate {
             opsTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.ops.refresh() }
         }
     }
+}
+
+
+// Fake recorder: writes speech/tone frames from a file in real time instead of opening the microphone.
+final class FakeRecorder: AVAudioRecorder {
+    static var source: [Int16] = []
+    static var cursor = 0
+    static var created: [FakeRecorder] = []
+    private var out: AVAudioFile?
+    private var timer: Timer?
+    private var live = false
+    private(set) var written: AVAudioFramePosition = 0
+    override var isRecording: Bool { live }
+    override var currentTime: TimeInterval { Double(written) / 16000 }
+    override func record(forDuration duration: TimeInterval) -> Bool {
+        guard let fmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
+              let f = try? AVAudioFile(forWriting: url, settings: fmt.settings, commonFormat: .pcmFormatInt16, interleaved: true) else { return false }
+        out = f; live = true; FakeRecorder.created.append(self)
+        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            guard let self, self.live, let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 1600) else { return }
+            b.frameLength = 1600
+            let p = b.int16ChannelData![0]
+            for i in 0..<1600 { p[i] = FakeRecorder.source[FakeRecorder.cursor % FakeRecorder.source.count]; FakeRecorder.cursor += 1 }
+            try? self.out?.write(from: b); self.written += 1600
+        }
+        return true
+    }
+    override func stop() { live = false; timer?.invalidate(); timer = nil; out = nil }
+    override func updateMeters() {}
+    override func averagePower(forChannel channelNumber: Int) -> Float { -20 }
+    // Injected failure: recorder dies with ok=false, like a lost input device.
+    func fail(silently: Bool) {
+        live = false; timer?.invalidate(); timer = nil; out = nil
+        if !silently { delegate?.audioRecorderDidFinishRecording?(self, successfully: false) }
+    }
+}
+
+// Awake with AWAKE_SELFTEST=segments AWAKE_SELFTEST_SRC=<16k mono int16 caf/wav> AWAKE_SELFTEST_SECS=90: --verify for the 30 s recovery.
+if ProcessInfo.processInfo.environment["AWAKE_SELFTEST"] == "segments" {
+    setvbuf(stdout, nil, _IONBF, 0)
+    let env = ProcessInfo.processInfo.environment
+    let secs = Double(env["AWAKE_SELFTEST_SECS"] ?? "90") ?? 90
+    let src = try! AVAudioFile(forReading: URL(fileURLWithPath: env["AWAKE_SELFTEST_SRC"]!), commonFormat: .pcmFormatInt16, interleaved: true)
+    let sb = AVAudioPCMBuffer(pcmFormat: src.processingFormat, frameCapacity: AVAudioFrameCount(src.length))!
+    try! src.read(into: sb)
+    FakeRecorder.source = Array(UnsafeBufferPointer(start: sb.int16ChannelData![0], count: Int(sb.frameLength)))
+    Recorder.dir = URL(fileURLWithPath: env["AWAKE_SELFTEST_DIR"] ?? NSTemporaryDirectory()).appendingPathComponent("awake-selftest")
+    let rec = Recorder()
+    var failures: [String] = []
+    func check(_ ok: Bool, _ msg: String) { print(ok ? "PASS" : "FAIL", msg); if !ok { failures.append(msg) } }
+    rec.recorderFactory = { url, settings in
+        let r = try FakeRecorder(url: url, settings: settings)
+        return r
+    }
+    var joinedURL: URL?
+    rec.onFinished = { joinedURL = $0 }
+    let t0 = Date()
+    rec.testBegin()
+    func opens() -> Int { rec.segmentOpenTimes.count }
+    func at(_ t: Double, _ f: @escaping () -> Void) { Timer.scheduledTimer(withTimeInterval: t, repeats: false) { _ in f() } }
+    // Injection 1: recorder stop with ok=false (delegate callback) at 10 s.
+    var n1 = 0, tFail1 = Date()
+    at(secs / 9) { n1 = opens(); tFail1 = Date(); FakeRecorder.created.last!.fail(silently: false) }
+    at(secs / 9 + 1.2) {
+        check(opens() == n1 + 1, "ok=false: new segment opened (segments \(n1) -> \(opens()))")
+        if opens() > n1 { let d = rec.segmentOpenTimes[n1].timeIntervalSince(tFail1); check(d < 1.0, String(format: "ok=false: new segment %.2f s after failure", d)) }
+    }
+    // Injection 2: route change (device switch). Recorder is dead and no delegate fires.
+    var n2 = 0, tFail2 = Date()
+    at(secs * 4 / 9) { n2 = opens(); tFail2 = Date(); FakeRecorder.created.last!.fail(silently: true); rec.testRouteChange() }
+    at(secs * 4 / 9 + 1.7) {
+        check(opens() == n2 + 1, "route change: new segment opened (segments \(n2) -> \(opens()))")
+        if opens() > n2 { let d = rec.segmentOpenTimes[n2].timeIntervalSince(tFail2); check(d < 1.0, String(format: "route change: new segment %.2f s after switch", d)) }
+    }
+    // Injection 3: silent death, found by the 1 s tick.
+    var n3 = 0, tFail3 = Date()
+    at(secs * 7 / 9) { n3 = opens(); tFail3 = Date(); FakeRecorder.created.last!.fail(silently: true) }
+    at(secs * 7 / 9 + 1.7) {
+        check(opens() == n3 + 1, "silent death: new segment opened (segments \(n3) -> \(opens()))")
+        if opens() > n3 { let d = rec.segmentOpenTimes[n3].timeIntervalSince(tFail3); check(d < 1.05, String(format: "silent death: new segment %.2f s after failure", d)) }
+    }
+    at(secs) {
+        let mainBlocked = Date()
+        rec.stop()
+        check(Date().timeIntervalSince(mainBlocked) < 0.5, String(format: "stop() returned in %.3f s (join off main thread)", Date().timeIntervalSince(mainBlocked)))
+    }
+    func finish() {
+        guard let j = joinedURL else { return }
+        let written = FakeRecorder.created.reduce(AVAudioFramePosition(0)) { $0 + $1.written }
+        let f = try! AVAudioFile(forReading: j)
+        check(f.length == written, "joined frames \(f.length) == all frames written \(written) (no audio lost)")
+        print(String(format: "segments=%d joined=%.1f s wall=%.1f s file=%@", FakeRecorder.created.count, Double(f.length) / 16000, Date().timeIntervalSince(t0), j.path))
+        print(failures.isEmpty ? "ALL PASS" : "FAILED \(failures.count)")
+        exit(failures.isEmpty ? 0 : 1)
+    }
+    Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in finish() }
+    RunLoop.main.run()
 }
 
 // Test-only entry point, deliberately outside the CLI modes and microphone paths.
